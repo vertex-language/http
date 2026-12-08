@@ -4,7 +4,7 @@
 
 package http
 
-import { fromUtf8 } from "str"
+import { fromUtf8, fromUtf8Unchecked } from "str"
 import { Bytes, ByteBuffer } from "bytes"
 
 unsafe extern "C" {
@@ -45,9 +45,21 @@ public struct ResponseHead {
     public bodyMode: BodyMode
 }
 
+/// Zero-copy parsed server request head (owning its `rawHead: Bytes` inside
+/// `headers` and pre-computing `url`, `bodyMode`, and `keepAlive` in a single
+/// pass).
+package struct ParsedServerRequest {
+    package method: Method
+    package url: Url
+    package version: Version
+    package headers: HeaderMap
+    package bodyMode: BodyMode
+    package keepAlive: bool
+}
+
 /// Finds the first index of `\r\n` in `buf` starting at `from` using SIMD-backed
 /// libc `memchr`.
-func findCrlf(buf: &[uint8], from: uint) -> Option<uint> {
+package func findCrlf(buf: &[uint8], from: uint) -> Option<uint> {
     let len = buf.len()
     if len < from + 2 {
         return None
@@ -70,7 +82,7 @@ func findCrlf(buf: &[uint8], from: uint) -> Option<uint> {
 
 /// Finds the end of the HTTP header block (`\r\n\r\n`), returning the byte
 /// index right after the terminating `\r\n\r\n`.
-func findHeaderEnd(buf: &[uint8]) -> Option<uint> {
+package func findHeaderEnd(buf: &[uint8]) -> Option<uint> {
     let len = buf.len()
     if len < 4 {
         return None
@@ -89,6 +101,253 @@ func findHeaderEnd(buf: &[uint8]) -> Option<uint> {
         pos = idx + 1
     }
     None
+}
+
+/// Checks whether a byte slice is pure ASCII (`< 128`) and therefore valid UTF-8
+/// without needing a full UTF-8 validation pass.
+func validateUtf8Fast(bytes: &[uint8]) -> bool {
+    var i: uint = 0
+    while i < bytes.len() {
+        if bytes[i] >= 128 {
+            return fromUtf8(bytes).isOk()
+        }
+        i += 1
+    }
+    true
+}
+
+/// Parses a `Content-Length` value (possibly comma-separated duplicates per
+/// RFC 9112 §6.3) directly from bytes with zero heap allocations.
+func parseContentLengthValue(val: &[uint8], parsedLen: &mut Option<uint64>) -> HttpResult<()> {
+    var start: uint = 0
+    let len = val.len()
+    loop {
+        var end = start
+        while end < len && val[end] != 44 { // ','
+            end += 1
+        }
+        var s = start
+        var e = end
+        while s < e && (val[s] == 32 || val[s] == 9) { s += 1 }
+        while e > s && (val[e - 1] == 32 || val[e - 1] == 9) { e -= 1 }
+        if s == e {
+            return Err(Error.new(ErrorKind.InvalidHeader, "invalid Content-Length"))
+        }
+        var n: uint64 = 0
+        var k = s
+        while k < e {
+            let d = val[k]
+            if d < 48 || d > 57 {
+                return Err(Error.new(ErrorKind.InvalidHeader, "invalid Content-Length"))
+            }
+            let digit = (d - 48) as uint64
+            if n > (uint64.MAX - digit) / 10 {
+                return Err(Error.new(ErrorKind.InvalidHeader, "Content-Length overflow"))
+            }
+            n = n * 10 + digit
+            k += 1
+        }
+        match *parsedLen {
+            Some(prev) if prev != n => {
+                return Err(Error.new(ErrorKind.InvalidHttp, "conflicting Content-Length headers"))
+            }
+            _ => *parsedLen = Some(n)
+        }
+        if end >= len {
+            break
+        }
+        start = end + 1
+    }
+    Ok(())
+}
+
+/// Zero-copy, zero-allocation server-side HTTP/1.1 request head parser.
+///
+/// `rawHead` must end immediately after the terminating `\r\n\r\n` and must
+/// not exceed `MAX_HEADER_BYTES`.
+package func parseRequestHeadBytes(rawHead: Bytes) -> HttpResult<ParsedServerRequest> {
+    let buf = rawHead.asSlice()
+    let headerEnd = buf.len()
+    let Some(lineEnd) = findCrlf(buf, 0) else {
+        return Err(Error.new(ErrorKind.InvalidHttp, "malformed request line"))
+    }
+    if !validateUtf8Fast(&buf[0..lineEnd]) {
+        return Err(Error.new(ErrorKind.InvalidHttp, "request line is not valid UTF-8"))
+    }
+
+    // Locate the two spaces separating METHOD SP TARGET SP VERSION.
+    var sp1: uint = 0
+    var foundSp1 = false
+    while sp1 < lineEnd {
+        if buf[sp1] == 32 {
+            foundSp1 = true
+            break
+        }
+        sp1 += 1
+    }
+    if !foundSp1 {
+        return Err(Error.new(ErrorKind.InvalidHttp, "invalid request line"))
+    }
+    var sp2 = sp1 + 1
+    var foundSp2 = false
+    while sp2 < lineEnd {
+        if buf[sp2] == 32 {
+            foundSp2 = true
+            break
+        }
+        sp2 += 1
+    }
+    if !foundSp2 || sp2 == sp1 + 1 {
+        return Err(Error.new(ErrorKind.InvalidHttp, "invalid request line"))
+    }
+    let targetStart = sp1 + 1
+    let targetEnd = sp2
+    let verStart = sp2 + 1
+    let verLen = lineEnd - verStart
+    let version = if verLen == 8
+        && buf[verStart] == 72 && buf[verStart + 1] == 84 && buf[verStart + 2] == 84
+        && buf[verStart + 3] == 80 && buf[verStart + 4] == 47 && buf[verStart + 5] == 49
+        && buf[verStart + 6] == 46
+    {
+        if buf[verStart + 7] == 49 {
+            Version.Http11
+        } else if buf[verStart + 7] == 48 {
+            Version.Http10
+        } else {
+            return Err(Error.new(ErrorKind.InvalidHttp, "unsupported HTTP version"))
+        }
+    } else {
+        return Err(Error.new(ErrorKind.InvalidHttp, "unsupported HTTP version"))
+    }
+
+    let methodStr = unsafe { fromUtf8Unchecked(&buf[0..sp1]) }
+    let method = Method.parse(methodStr)?
+
+    // Single-pass header parse: validate, store zero-copy spans, and inspect
+    // Host / Content-Length / Transfer-Encoding / Connection simultaneously.
+    var headers = HeaderMap.new()
+    var hostSpan: Option<(uint, uint)> = None
+    var hasHost = false
+    var hasTe = false
+    var hasChunked = false
+    var hasCl = false
+    var parsedCl: Option<uint64> = None
+    var connClose = false
+    var connKeepAlive = false
+
+    var pos = lineEnd + 2
+    let headersEnd = headerEnd - 2
+    while pos < headersEnd {
+        let Some(eol) = findCrlf(buf, pos) else {
+            return Err(Error.new(ErrorKind.InvalidHeader, "unterminated header line"))
+        }
+        if eol == pos {
+            break
+        }
+        // Find `:` in pos..eol.
+        var colon = pos
+        var foundColon = false
+        while colon < eol {
+            if buf[colon] == 58 { // ':'
+                foundColon = true
+                break
+            }
+            colon += 1
+        }
+        if !foundColon {
+            return Err(Error.new(ErrorKind.InvalidHeader, "missing `:` in header"))
+        }
+        let nameBytes = &buf[pos..colon]
+        if !isValidTokenBytes(nameBytes) {
+            return Err(Error.new(ErrorKind.InvalidHeader, "invalid header name"))
+        }
+        var valStart = colon + 1
+        var valEnd = eol
+        while valStart < valEnd && (buf[valStart] == 32 || buf[valStart] == 9) {
+            valStart += 1
+        }
+        while valEnd > valStart && (buf[valEnd - 1] == 32 || buf[valEnd - 1] == 9) {
+            valEnd -= 1
+        }
+        let valBytes = &buf[valStart..valEnd]
+        if !isValidHeaderValueBytes(valBytes) {
+            return Err(Error.new(ErrorKind.InvalidHeader, "invalid characters in header value"))
+        }
+        if !validateUtf8Fast(valBytes) {
+            return Err(Error.new(ErrorKind.InvalidHeader, "header line is not valid UTF-8"))
+        }
+
+        let kind = HeaderKind.fromBytes(nameBytes)
+        if kind == HeaderKind.Host {
+            if !hasHost {
+                hostSpan = Some((valStart, valEnd))
+                hasHost = true
+            }
+        } else if kind == HeaderKind.Connection {
+            if containsIgnoreAsciiCaseBytes(valBytes, "close".asBytes()) {
+                connClose = true
+            }
+            if containsIgnoreAsciiCaseBytes(valBytes, "keep-alive".asBytes()) {
+                connKeepAlive = true
+            }
+        } else if kind == HeaderKind.TransferEncoding {
+            hasTe = true
+            if containsIgnoreAsciiCaseBytes(valBytes, "chunked".asBytes()) {
+                hasChunked = true
+            }
+        } else if kind == HeaderKind.ContentLength {
+            hasCl = true
+            parseContentLengthValue(valBytes, &mut parsedCl)?
+        }
+
+        headers.appendSpan(
+            kind,
+            pos as uint32,
+            (colon - pos) as uint32,
+            valStart as uint32,
+            (valEnd - valStart) as uint32,
+        )
+        pos = eol + 2
+    }
+
+    if version == Version.Http11 && !hasHost {
+        return Err(Error.new(ErrorKind.InvalidHttp, "HTTP/1.1 request missing Host header"))
+    }
+    let bodyMode = if hasTe {
+        if hasCl {
+            return Err(Error.new(ErrorKind.InvalidHttp, "message contains both Transfer-Encoding and Content-Length"))
+        }
+        if !hasChunked {
+            return Err(Error.new(ErrorKind.InvalidHttp, "unsupported Transfer-Encoding without chunked"))
+        }
+        BodyMode.Chunked
+    } else if hasCl {
+        let len = parsedCl.unwrapOr(0)
+        if len == 0 { BodyMode.Empty } else { BodyMode.Fixed(len) }
+    } else {
+        BodyMode.Empty
+    }
+
+    let keepAlive = if connClose {
+        false
+    } else {
+        match version {
+            Version.Http11 => true
+            Version.Http10 => connKeepAlive
+        }
+    }
+
+    let url = Url.fromTargetBytes(&rawHead, targetStart, targetEnd, hostSpan)?
+    headers.setRawHead(rawHead)
+
+    Ok(ParsedServerRequest {
+        method,
+        url,
+        version,
+        headers,
+        bodyMode,
+        keepAlive,
+    })
 }
 
 func parseHeaders(buf: &[uint8], start: uint, end: uint) -> HttpResult<HeaderMap> {
@@ -142,30 +401,20 @@ func determineBodyMode(headers: &HeaderMap, isRequest: bool, status: Option<Stat
     var hasChunked = false
     var hasCl = false
     var parsedLen: Option<uint64> = None
-    let entries = headers.entries()
+    let total = headers.len()
     var i: uint = 0
-    while i < entries.len() {
-        let name = entries[i].name.asStr()
-        if eqIgnoreAsciiCase(name, "transfer-encoding") {
+    while i < total {
+        let kind = headers.kindAt(i)
+        if kind == HeaderKind.TransferEncoding {
             hasTe = true
-            if containsIgnoreAsciiCase(entries[i].value.asStr(), "chunked") {
+            let (_, val) = headers.entryAt(i)
+            if containsIgnoreAsciiCase(val, "chunked") {
                 hasChunked = true
             }
-        } else if eqIgnoreAsciiCase(name, "content-length") {
+        } else if kind == HeaderKind.ContentLength {
             hasCl = true
-            for part in entries[i].value.asStr().split(",") {
-                let trimmed = part.trim()
-                let n = match trimmed.parse<uint64>() {
-                    Ok(v) => v
-                    Err(_) => return Err(Error.fromString(ErrorKind.InvalidHeader, format("invalid Content-Length `{trimmed}`")))
-                }
-                match parsedLen {
-                    Some(prev) if prev != n => {
-                        return Err(Error.new(ErrorKind.InvalidHttp, "conflicting Content-Length headers"))
-                    }
-                    _ => parsedLen = Some(n)
-                }
-            }
+            let (_, val) = headers.entryAt(i)
+            parseContentLengthValue(val.asBytes(), &mut parsedLen)?
         }
         i += 1
     }
@@ -293,12 +542,12 @@ public func parseResponseHead(buf: &[uint8], requestWasHead: bool) -> HttpResult
 
 /// Whether a connection should stay open after this message (RFC 9112 §9.3).
 public func shouldKeepAlive(version: Version, headers: &HeaderMap) -> bool {
-    let entries = headers.entries()
+    let total = headers.len()
     var i: uint = 0
     var sawKeepAlive = false
-    while i < entries.len() {
-        if eqIgnoreAsciiCase(entries[i].name.asStr(), "connection") {
-            let v = entries[i].value.asStr()
+    while i < total {
+        if headers.kindAt(i) == HeaderKind.Connection {
+            let (_, v) = headers.entryAt(i)
             if containsIgnoreAsciiCase(v, "close") {
                 return false
             }
@@ -378,14 +627,14 @@ public func encodeRequest(req: &Request, keepAlive: bool) -> HttpResult<ByteBuff
     var hasConn = false
     var hasCl = false
     var hasTe = false
-    let entries = req.headers.entries()
+    let total = req.headers.len()
     var i: uint = 0
-    while i < entries.len() {
-        let name = entries[i].name.asStr()
-        if eqIgnoreAsciiCase(name, "host") { hasHost = true }
-        else if eqIgnoreAsciiCase(name, "connection") { hasConn = true }
-        else if eqIgnoreAsciiCase(name, "content-length") { hasCl = true }
-        else if eqIgnoreAsciiCase(name, "transfer-encoding") { hasTe = true }
+    while i < total {
+        let kind = req.headers.kindAt(i)
+        if kind == HeaderKind.Host { hasHost = true }
+        else if kind == HeaderKind.Connection { hasConn = true }
+        else if kind == HeaderKind.ContentLength { hasCl = true }
+        else if kind == HeaderKind.TransferEncoding { hasTe = true }
         i += 1
     }
 
@@ -415,10 +664,10 @@ public func encodeRequest(req: &Request, keepAlive: bool) -> HttpResult<ByteBuff
     }
 
     i = 0
-    while i < entries.len() {
-        let name = entries[i].name.asStr()
-        let value = entries[i].value.asStr()
-        if !isValidToken(name) {
+    while i < total {
+        let kind = req.headers.kindAt(i)
+        let (name, value) = req.headers.entryAt(i)
+        if kind == HeaderKind.Other && !isValidToken(name) {
             return Err(Error.fromString(ErrorKind.InvalidHeader, format("invalid header name `{name}`")))
         }
         if !isValidHeaderValue(value) {
@@ -458,14 +707,14 @@ package func encodeResponseInto(
     var hasTe = false
     var hasConn = false
     var hasDate = false
-    let entries = res.headers.entries()
+    let total = res.headers.len()
     var i: uint = 0
-    while i < entries.len() {
-        let name = entries[i].name.asStr()
-        if eqIgnoreAsciiCase(name, "content-length") { hasCl = true }
-        else if eqIgnoreAsciiCase(name, "transfer-encoding") { hasTe = true }
-        else if eqIgnoreAsciiCase(name, "connection") { hasConn = true }
-        else if eqIgnoreAsciiCase(name, "date") { hasDate = true }
+    while i < total {
+        let kind = res.headers.kindAt(i)
+        if kind == HeaderKind.ContentLength { hasCl = true }
+        else if kind == HeaderKind.TransferEncoding { hasTe = true }
+        else if kind == HeaderKind.Connection { hasConn = true }
+        else if kind == HeaderKind.Date { hasDate = true }
         i += 1
     }
 
@@ -486,10 +735,10 @@ package func encodeResponseInto(
     }
 
     i = 0
-    while i < entries.len() {
-        let name = entries[i].name.asStr()
-        let value = entries[i].value.asStr()
-        if !isValidToken(name) {
+    while i < total {
+        let kind = res.headers.kindAt(i)
+        let (name, value) = res.headers.entryAt(i)
+        if kind == HeaderKind.Other && !isValidToken(name) {
             return Err(Error.fromString(ErrorKind.InvalidHeader, format("invalid header name `{name}`")))
         }
         if !isValidHeaderValue(value) {

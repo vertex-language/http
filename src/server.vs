@@ -69,13 +69,36 @@ public async func serveConnection<S: Reader + Writer, F: Fn(Request) -> Fut, Fut
     var dateCache = DateCache.new()
 
     loop {
-        let head = loop {
-            match parseRequestHead(buf.asSlice()) {
-                Ok(Some((h, consumed))) => {
-                    buf.advance(consumed)
-                    break h
+        let parsed = loop {
+            match findHeaderEnd(buf.asSlice()) {
+                Some(headerEnd) => {
+                    if headerEnd > MAX_HEADER_BYTES {
+                        let bad = Response.new(StatusCode.PAYLOAD_TOO_LARGE).withTextBody("HTTP request headers exceed maximum size")
+                        let _ = encodeResponseInto(&mut writeBuf, &bad, false, false, false, Some(dateCache.headerLine()), true)?
+                        let _ = flushWriteBuf(&mut stream, &mut writeBuf).await
+                        let _ = stream.close().await
+                        return Ok(())
+                    }
+                    let rawHead = buf.splitTo(headerEnd).freeze()
+                    match parseRequestHeadBytes(rawHead) {
+                        Ok(p) => break p
+                        Err(e) => {
+                            let bad = Response.badRequest(e.message())
+                            let _ = encodeResponseInto(&mut writeBuf, &bad, false, false, false, Some(dateCache.headerLine()), true)?
+                            let _ = flushWriteBuf(&mut stream, &mut writeBuf).await
+                            let _ = stream.close().await
+                            return Ok(())
+                        }
+                    }
                 }
-                Ok(None) => {
+                None => {
+                    if buf.len() > MAX_HEADER_BYTES {
+                        let bad = Response.new(StatusCode.PAYLOAD_TOO_LARGE).withTextBody("HTTP request headers exceed maximum size")
+                        let _ = encodeResponseInto(&mut writeBuf, &bad, false, false, false, Some(dateCache.headerLine()), true)?
+                        let _ = flushWriteBuf(&mut stream, &mut writeBuf).await
+                        let _ = stream.close().await
+                        return Ok(())
+                    }
                     // Never block on read while pipelined responses are queued.
                     flushWriteBuf(&mut stream, &mut writeBuf).await?
                     let n = stream.readBuf(&mut buf).await?
@@ -90,17 +113,10 @@ public async func serveConnection<S: Reader + Writer, F: Fn(Request) -> Fut, Fut
                         return Ok(())
                     }
                 }
-                Err(e) => {
-                    let bad = Response.badRequest(e.message())
-                    let _ = encodeResponseInto(&mut writeBuf, &bad, false, false, false, Some(dateCache.headerLine()), true)?
-                    let _ = flushWriteBuf(&mut stream, &mut writeBuf).await
-                    let _ = stream.close().await
-                    return Ok(())
-                }
             }
         }
 
-        let body = match readBody(&mut stream, &mut buf, head.bodyMode, DEFAULT_MAX_BODY_BYTES).await {
+        let body = match readBody(&mut stream, &mut buf, parsed.bodyMode, DEFAULT_MAX_BODY_BYTES).await {
             Ok(b) => b
             Err(e) => {
                 let status = if e.kind() == ErrorKind.BodyTooLarge {
@@ -116,29 +132,23 @@ public async func serveConnection<S: Reader + Writer, F: Fn(Request) -> Fut, Fut
             }
         }
 
-        let url = match Url.fromTarget(head.target.asStr(), head.headers.get("host")) {
-            Ok(u) => u
-            Err(e) => {
-                let bad = Response.badRequest(e.message())
-                let _ = encodeResponseInto(&mut writeBuf, &bad, false, false, false, Some(dateCache.headerLine()), true)?
-                let _ = flushWriteBuf(&mut stream, &mut writeBuf).await
-                let _ = stream.close().await
-                return Ok(())
-            }
-        }
-
-        let isHead = head.method == Method.Head
-        let reqVersion = head.version
-        let reqKeepAlive = shouldKeepAlive(reqVersion, &head.headers)
+        let isHead = parsed.method == Method.Head
+        let reqVersion = parsed.version
+        let reqKeepAlive = parsed.keepAlive
         let req = Request {
-            method: head.method,
-            url,
+            method: parsed.method,
+            url: parsed.url,
             version: reqVersion,
-            headers: head.headers,
+            headers: parsed.headers,
             body,
         }
 
         let res = handler(req).await
+        // `req` (and its `rawHead` ref) has been dropped; reclaim `buf` back to
+        // offset 0 immediately when drained so keep-alive never reallocates.
+        if buf.isEmpty() {
+            buf.clear()
+        }
         let keepAlive = reqKeepAlive && shouldKeepAlive(res.version, &res.headers)
         let explicitKeepAlive = keepAlive && reqVersion == Version.Http10
         let dateLine = dateCache.headerLine()

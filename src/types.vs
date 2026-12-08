@@ -1,13 +1,14 @@
-//! Core HTTP types: `Method`, `Version`, `StatusCode`, and `HeaderMap`.
+//! Core HTTP types: `Method`, `Version`, `StatusCode`, and zero-copy inline
+//! `HeaderMap`.
 
 package http
 
+import { fromUtf8Unchecked } from "str"
+import { Bytes } from "bytes"
 import { Debug, Display, Formatter, Result as FmtResult } from "fmt"
 
-/// Case-insensitive ASCII equality.
-package func eqIgnoreAsciiCase(a: &string, b: &string) -> bool {
-    let ab = a.asBytes()
-    let bb = b.asBytes()
+/// Case-insensitive ASCII equality on byte slices.
+package func eqIgnoreAsciiCaseBytes(ab: &[uint8], bb: &[uint8]) -> bool {
     if ab.len() != bb.len() {
         return false
     }
@@ -23,6 +24,11 @@ package func eqIgnoreAsciiCase(a: &string, b: &string) -> bool {
         i += 1
     }
     true
+}
+
+/// Case-insensitive ASCII equality.
+package func eqIgnoreAsciiCase(a: &string, b: &string) -> bool {
+    eqIgnoreAsciiCaseBytes(a.asBytes(), b.asBytes())
 }
 
 package func toAsciiLower(s: &string) -> string {
@@ -51,9 +57,7 @@ package func toAsciiLower(s: &string) -> string {
     out
 }
 
-package func containsIgnoreAsciiCase(haystack: &string, needle: &string) -> bool {
-    let hb = haystack.asBytes()
-    let nb = needle.asBytes()
+package func containsIgnoreAsciiCaseBytes(hb: &[uint8], nb: &[uint8]) -> bool {
     if nb.len() == 0 { return true }
     if nb.len() > hb.len() { return false }
     var i: uint = 0
@@ -78,9 +82,12 @@ package func containsIgnoreAsciiCase(haystack: &string, needle: &string) -> bool
     false
 }
 
-/// Checks RFC 9110 token characters (tchar).
-package func isValidToken(s: &string) -> bool {
-    let bytes = s.asBytes()
+package func containsIgnoreAsciiCase(haystack: &string, needle: &string) -> bool {
+    containsIgnoreAsciiCaseBytes(haystack.asBytes(), needle.asBytes())
+}
+
+/// Checks RFC 9110 token characters (tchar) on a byte slice.
+package func isValidTokenBytes(bytes: &[uint8]) -> bool {
     if bytes.len() == 0 { return false }
     var i: uint = 0
     while i < bytes.len() {
@@ -97,9 +104,13 @@ package func isValidToken(s: &string) -> bool {
     true
 }
 
+/// Checks RFC 9110 token characters (tchar).
+package func isValidToken(s: &string) -> bool {
+    isValidTokenBytes(s.asBytes())
+}
+
 /// Checks that a header value contains no CR, LF, or NUL bytes (CRLF injection guard).
-package func isValidHeaderValue(s: &string) -> bool {
-    let bytes = s.asBytes()
+package func isValidHeaderValueBytes(bytes: &[uint8]) -> bool {
     var i: uint = 0
     while i < bytes.len() {
         let b = bytes[i]
@@ -109,6 +120,11 @@ package func isValidHeaderValue(s: &string) -> bool {
         i += 1
     }
     true
+}
+
+/// Checks that a header value contains no CR, LF, or NUL bytes (CRLF injection guard).
+package func isValidHeaderValue(s: &string) -> bool {
+    isValidHeaderValueBytes(s.asBytes())
 }
 
 /// HTTP request method (RFC 9110 §9).
@@ -128,18 +144,27 @@ public enum Method {
 
 implement Method {
     public func parse(s: &string) -> HttpResult<Method> {
-        if !isValidToken(s) {
+        let b = s.asBytes()
+        if b.len() == 3 {
+            if b[0] == 71 && b[1] == 69 && b[2] == 84 { return Ok(Method.Get) }
+            if b[0] == 80 && b[1] == 85 && b[2] == 84 { return Ok(Method.Put) }
+        } else if b.len() == 4 {
+            if b[0] == 80 && b[1] == 79 && b[2] == 83 && b[3] == 84 { return Ok(Method.Post) }
+            if b[0] == 72 && b[1] == 69 && b[2] == 65 && b[3] == 68 { return Ok(Method.Head) }
+        } else if s == "DELETE" {
+            return Ok(Method.Delete)
+        } else if s == "PATCH" {
+            return Ok(Method.Patch)
+        } else if s == "OPTIONS" {
+            return Ok(Method.Options)
+        } else if s == "CONNECT" {
+            return Ok(Method.Connect)
+        } else if s == "TRACE" {
+            return Ok(Method.Trace)
+        }
+        if !isValidTokenBytes(b) {
             return Err(Error.fromString(ErrorKind.InvalidMethod, format("invalid HTTP method `{s}`")))
         }
-        if s == "GET" { return Ok(Method.Get) }
-        if s == "HEAD" { return Ok(Method.Head) }
-        if s == "POST" { return Ok(Method.Post) }
-        if s == "PUT" { return Ok(Method.Put) }
-        if s == "DELETE" { return Ok(Method.Delete) }
-        if s == "PATCH" { return Ok(Method.Patch) }
-        if s == "OPTIONS" { return Ok(Method.Options) }
-        if s == "CONNECT" { return Ok(Method.Connect) }
-        if s == "TRACE" { return Ok(Method.Trace) }
         Ok(Method.Custom(String.from(s)))
     }
 
@@ -295,49 +320,326 @@ implement Display for StatusCode {
     }
 }
 
-/// One header field `(name, value)` in a `HeaderMap`.
+/// Fast 1-byte tag for common HTTP header names, enabling O(1) tag equality
+/// and zero-copy canonical name storage.
+@derive(Clone, Copy, PartialEq, Eq, Debug)
+package enum HeaderKind {
+    Host
+    Connection
+    ContentLength
+    TransferEncoding
+    ContentType
+    Date
+    Location
+    UserAgent
+    Accept
+    AcceptEncoding
+    SetCookie
+    Authorization
+    CacheControl
+    Server
+    Cookie
+    Other
+}
+
+implement HeaderKind {
+    package func fromBytes(b: &[uint8]) -> HeaderKind {
+        let len = b.len()
+        if len == 4 {
+            if eqIgnoreAsciiCaseBytes(b, "host".asBytes()) { return HeaderKind.Host }
+            if eqIgnoreAsciiCaseBytes(b, "date".asBytes()) { return HeaderKind.Date }
+        } else if len == 6 {
+            if eqIgnoreAsciiCaseBytes(b, "accept".asBytes()) { return HeaderKind.Accept }
+            if eqIgnoreAsciiCaseBytes(b, "server".asBytes()) { return HeaderKind.Server }
+            if eqIgnoreAsciiCaseBytes(b, "cookie".asBytes()) { return HeaderKind.Cookie }
+        } else if len == 8 {
+            if eqIgnoreAsciiCaseBytes(b, "location".asBytes()) { return HeaderKind.Location }
+        } else if len == 10 {
+            if eqIgnoreAsciiCaseBytes(b, "connection".asBytes()) { return HeaderKind.Connection }
+            if eqIgnoreAsciiCaseBytes(b, "user-agent".asBytes()) { return HeaderKind.UserAgent }
+            if eqIgnoreAsciiCaseBytes(b, "set-cookie".asBytes()) { return HeaderKind.SetCookie }
+        } else if len == 12 {
+            if eqIgnoreAsciiCaseBytes(b, "content-type".asBytes()) { return HeaderKind.ContentType }
+        } else if len == 13 {
+            if eqIgnoreAsciiCaseBytes(b, "authorization".asBytes()) { return HeaderKind.Authorization }
+            if eqIgnoreAsciiCaseBytes(b, "cache-control".asBytes()) { return HeaderKind.CacheControl }
+        } else if len == 14 {
+            if eqIgnoreAsciiCaseBytes(b, "content-length".asBytes()) { return HeaderKind.ContentLength }
+        } else if len == 15 {
+            if eqIgnoreAsciiCaseBytes(b, "accept-encoding".asBytes()) { return HeaderKind.AcceptEncoding }
+        } else if len == 17 {
+            if eqIgnoreAsciiCaseBytes(b, "transfer-encoding".asBytes()) { return HeaderKind.TransferEncoding }
+        }
+        HeaderKind.Other
+    }
+
+    package func fromName(s: &string) -> HeaderKind {
+        HeaderKind.fromBytes(s.asBytes())
+    }
+
+    package func canonicalName(self) -> &static string {
+        match self {
+            HeaderKind.Host => "host"
+            HeaderKind.Connection => "connection"
+            HeaderKind.ContentLength => "content-length"
+            HeaderKind.TransferEncoding => "transfer-encoding"
+            HeaderKind.ContentType => "content-type"
+            HeaderKind.Date => "date"
+            HeaderKind.Location => "location"
+            HeaderKind.UserAgent => "user-agent"
+            HeaderKind.Accept => "accept"
+            HeaderKind.AcceptEncoding => "accept-encoding"
+            HeaderKind.SetCookie => "set-cookie"
+            HeaderKind.Authorization => "authorization"
+            HeaderKind.CacheControl => "cache-control"
+            HeaderKind.Server => "server"
+            HeaderKind.Cookie => "cookie"
+            HeaderKind.Other => ""
+        }
+    }
+}
+
+/// One owned header field `(name, value)` returned by `HeaderMap.entries()`.
 @derive(Clone, PartialEq, Eq, Debug)
 public struct HeaderField {
     public name: string
     public value: string
 }
 
-/// A list of HTTP headers with case-insensitive lookup and multi-value support.
-@derive(Clone, PartialEq, Eq, Debug)
+@derive(Clone)
+enum HeaderNameStorage {
+    Known(HeaderKind)
+    Span(uint32, uint32)
+    Custom(SmallStr)
+}
+
+@derive(Clone)
+enum HeaderValueStorage {
+    Span(uint32, uint32)
+    Inline([uint8; 30], uint8)
+    Owned(string)
+}
+
+implement HeaderValueStorage {
+    func fromStr(s: &string) -> HeaderValueStorage {
+        let bytes = s.asBytes()
+        let len = bytes.len()
+        if len <= SMALL_STR_CAP {
+            var buf: [uint8; 30] = [0; 30]
+            var i: uint = 0
+            while i < len {
+                buf[i] = bytes[i]
+                i += 1
+            }
+            return HeaderValueStorage.Inline(buf, len as uint8)
+        }
+        HeaderValueStorage.Owned(String.from(s))
+    }
+}
+
+@derive(Clone)
+struct HeaderSlot {
+    kind: HeaderKind
+    name: HeaderNameStorage
+    value: HeaderValueStorage
+}
+
+func emptySlot() -> HeaderSlot {
+    HeaderSlot {
+        kind: HeaderKind.Other,
+        name: HeaderNameStorage.Known(HeaderKind.Other),
+        value: HeaderValueStorage.Span(0, 0),
+    }
+}
+
+const INLINE_HEADERS: uint = 8
+
+/// A list of HTTP headers with case-insensitive lookup, multi-value support,
+/// 8 inline slots (zero heap allocation for typical requests/responses), and
+/// zero-copy `Bytes` spans for wire-parsed headers.
+@derive(Clone)
 public struct HeaderMap {
-    fields: Vec<HeaderField>
+    rawHead: Bytes
+    inlineCount: uint8
+    inline: [HeaderSlot; 8]
+    overflow: Vec<HeaderSlot>
 }
 
 implement HeaderMap {
     public func new() -> HeaderMap {
-        HeaderMap { fields: Vec.new() }
+        HeaderMap {
+            rawHead: Bytes.new(),
+            inlineCount: 0,
+            inline: [
+                emptySlot(), emptySlot(), emptySlot(), emptySlot(),
+                emptySlot(), emptySlot(), emptySlot(), emptySlot(),
+            ],
+            overflow: Vec.new(),
+        }
     }
 
-    public func len(&self) -> uint { self.fields.len() }
-    public func isEmpty(&self) -> bool { self.fields.isEmpty() }
+    package func withRawHead(rawHead: Bytes) -> HeaderMap {
+        HeaderMap {
+            rawHead,
+            inlineCount: 0,
+            inline: [
+                emptySlot(), emptySlot(), emptySlot(), emptySlot(),
+                emptySlot(), emptySlot(), emptySlot(), emptySlot(),
+            ],
+            overflow: Vec.new(),
+        }
+    }
+
+    package func setRawHead(&mut self, rawHead: Bytes) {
+        self.rawHead = rawHead
+    }
+
+    public func len(&self) -> uint {
+        (self.inlineCount as uint) + self.overflow.len()
+    }
+
+    public func isEmpty(&self) -> bool {
+        self.inlineCount == 0 && self.overflow.isEmpty()
+    }
+
+    func slotAt(&self, idx: uint) -> &HeaderSlot {
+        let ic = self.inlineCount as uint
+        if idx < ic {
+            &self.inline[idx]
+        } else {
+            &self.overflow[idx - ic]
+        }
+    }
+
+    func slotName(&self, slot: &HeaderSlot) -> &string {
+        match &slot.name {
+            HeaderNameStorage.Known(k) => k.canonicalName()
+            HeaderNameStorage.Span(off, len) => {
+                let s = *off as uint
+                let e = s + (*len as uint)
+                unsafe { fromUtf8Unchecked(&self.rawHead.asSlice()[s..e]) }
+            }
+            HeaderNameStorage.Custom(s) => s.asStr()
+        }
+    }
+
+    func slotValue(&self, slot: &HeaderSlot) -> &string {
+        match &slot.value {
+            HeaderValueStorage.Span(off, len) => {
+                let s = *off as uint
+                let e = s + (*len as uint)
+                unsafe { fromUtf8Unchecked(&self.rawHead.asSlice()[s..e]) }
+            }
+            HeaderValueStorage.Inline(buf, len) => {
+                unsafe { fromUtf8Unchecked(&buf[0..(*len as uint)]) }
+            }
+            HeaderValueStorage.Owned(s) => s.asStr()
+        }
+    }
+
+    func slotMatches(&self, slot: &HeaderSlot, kind: HeaderKind, name: &string) -> bool {
+        if kind != HeaderKind.Other {
+            slot.kind == kind
+        } else {
+            slot.kind == HeaderKind.Other && eqIgnoreAsciiCase(self.slotName(slot), name)
+        }
+    }
+
+    func pushSlot(&mut self, slot: HeaderSlot) {
+        let ic = self.inlineCount as uint
+        if ic < INLINE_HEADERS {
+            self.inline[ic] = slot
+            self.inlineCount += 1
+        } else {
+            self.overflow.push(slot)
+        }
+    }
+
+    func removeAt(&mut self, idx: uint) {
+        let ic = self.inlineCount as uint
+        if idx < ic {
+            var j = idx
+            while j + 1 < ic {
+                self.inline[j] = self.inline[j + 1].clone()
+                j += 1
+            }
+            if !self.overflow.isEmpty() {
+                self.inline[ic - 1] = self.overflow.remove(0)
+            } else {
+                self.inline[ic - 1] = emptySlot()
+                self.inlineCount -= 1
+            }
+        } else {
+            let _ = self.overflow.remove(idx - ic)
+        }
+    }
+
+    /// Appends a wire-parsed zero-copy header span into `self.rawHead`.
+    package func appendSpan(
+        &mut self,
+        kind: HeaderKind,
+        nameOff: uint32,
+        nameLen: uint32,
+        valOff: uint32,
+        valLen: uint32,
+    ) {
+        let name = if kind != HeaderKind.Other {
+            HeaderNameStorage.Known(kind)
+        } else {
+            HeaderNameStorage.Span(nameOff, nameLen)
+        }
+        self.pushSlot(HeaderSlot {
+            kind,
+            name,
+            value: HeaderValueStorage.Span(valOff, valLen),
+        })
+    }
+
+    package func entryAt(&self, idx: uint) -> (&string, &string) {
+        let slot = self.slotAt(idx)
+        (self.slotName(slot), self.slotValue(slot))
+    }
+
+    package func kindAt(&self, idx: uint) -> HeaderKind {
+        self.slotAt(idx).kind
+    }
 
     /// Replaces any existing entries with `name` (case-insensitive) in place
-    /// and inserts `(name, value)` without allocating a replacement `Vec`.
+    /// and inserts `(name, value)`.
     public func insert(&mut self, name: &string, value: &string) {
+        let kind = HeaderKind.fromName(name)
         var replaced = false
         var i: uint = 0
-        while i < self.fields.len() {
-            if eqIgnoreAsciiCase(self.fields[i].name.asStr(), name) {
+        while i < self.len() {
+            let matches = self.slotMatches(self.slotAt(i), kind, name)
+            if matches {
                 if !replaced {
-                    self.fields[i].value = String.from(value)
+                    let v = HeaderValueStorage.fromStr(value)
+                    let ic = self.inlineCount as uint
+                    if i < ic {
+                        self.inline[i].value = v
+                    } else {
+                        self.overflow[i - ic].value = v
+                    }
                     replaced = true
                     i += 1
                 } else {
-                    let _ = self.fields.remove(i)
+                    self.removeAt(i)
                 }
             } else {
                 i += 1
             }
         }
         if !replaced {
-            self.fields.push(HeaderField {
-                name: toAsciiLower(name),
-                value: String.from(value),
+            let nameStorage = if kind != HeaderKind.Other {
+                HeaderNameStorage.Known(kind)
+            } else {
+                HeaderNameStorage.Custom(SmallStr.fromStrLower(name))
+            }
+            self.pushSlot(HeaderSlot {
+                kind,
+                name: nameStorage,
+                value: HeaderValueStorage.fromStr(value),
             })
         }
     }
@@ -345,18 +647,28 @@ implement HeaderMap {
     /// Appends `(name, value)` without removing existing entries with the same
     /// name (useful for `Set-Cookie` and multi-value headers).
     public func append(&mut self, name: &string, value: &string) {
-        self.fields.push(HeaderField {
-            name: toAsciiLower(name),
-            value: String.from(value),
+        let kind = HeaderKind.fromName(name)
+        let nameStorage = if kind != HeaderKind.Other {
+            HeaderNameStorage.Known(kind)
+        } else {
+            HeaderNameStorage.Custom(SmallStr.fromStrLower(name))
+        }
+        self.pushSlot(HeaderSlot {
+            kind,
+            name: nameStorage,
+            value: HeaderValueStorage.fromStr(value),
         })
     }
 
     /// Returns the first header value matching `name` (case-insensitive).
     public func get(&self, name: &string) -> Option<&string> {
+        let kind = HeaderKind.fromName(name)
+        let total = self.len()
         var i: uint = 0
-        while i < self.fields.len() {
-            if eqIgnoreAsciiCase(self.fields[i].name.asStr(), name) {
-                return Some(self.fields[i].value.asStr())
+        while i < total {
+            let slot = self.slotAt(i)
+            if self.slotMatches(slot, kind, name) {
+                return Some(self.slotValue(slot))
             }
             i += 1
         }
@@ -365,11 +677,14 @@ implement HeaderMap {
 
     /// Returns all header values matching `name` (case-insensitive).
     public func getAll(&self, name: &string) -> Vec<&string> {
+        let kind = HeaderKind.fromName(name)
         var out: Vec<&string> = Vec.new()
+        let total = self.len()
         var i: uint = 0
-        while i < self.fields.len() {
-            if eqIgnoreAsciiCase(self.fields[i].name.asStr(), name) {
-                out.push(self.fields[i].value.asStr())
+        while i < total {
+            let slot = self.slotAt(i)
+            if self.slotMatches(slot, kind, name) {
+                out.push(self.slotValue(slot))
             }
             i += 1
         }
@@ -382,18 +697,67 @@ implement HeaderMap {
 
     /// Removes all entries matching `name` (case-insensitive) in place.
     public func remove(&mut self, name: &string) {
+        let kind = HeaderKind.fromName(name)
         var i: uint = 0
-        while i < self.fields.len() {
-            if eqIgnoreAsciiCase(self.fields[i].name.asStr(), name) {
-                let _ = self.fields.remove(i)
+        while i < self.len() {
+            if self.slotMatches(self.slotAt(i), kind, name) {
+                self.removeAt(i)
             } else {
                 i += 1
             }
         }
     }
 
-    /// All header fields in insertion order.
-    public func entries(&self) -> &[HeaderField] {
-        self.fields.asSlice()
+    /// Returns all header fields in insertion order.
+    public func entries(&self) -> Vec<HeaderField> {
+        let total = self.len()
+        var out: Vec<HeaderField> = Vec.withCapacity(total)
+        var i: uint = 0
+        while i < total {
+            let (n, v) = self.entryAt(i)
+            out.push(HeaderField { name: String.from(n), value: String.from(v) })
+            i += 1
+        }
+        out
+    }
+}
+
+implement PartialEq for HeaderMap {
+    func eq(&self, other: &HeaderMap) -> bool {
+        let total = self.len()
+        if total != other.len() {
+            return false
+        }
+        var i: uint = 0
+        while i < total {
+            let (n1, v1) = self.entryAt(i)
+            let (n2, v2) = other.entryAt(i)
+            if !eqIgnoreAsciiCase(n1, n2) || v1 != v2 {
+                return false
+            }
+            i += 1
+        }
+        true
+    }
+}
+
+implement Eq for HeaderMap {}
+
+implement Debug for HeaderMap {
+    func fmt(&self, f: &mut Formatter) -> FmtResult {
+        f.writeStr("HeaderMap [")?;
+        let total = self.len()
+        var i: uint = 0
+        while i < total {
+            if i > 0 {
+                f.writeStr(", ")?;
+            }
+            let (n, v) = self.entryAt(i)
+            f.writeStr(n)?;
+            f.writeStr(": ")?;
+            f.writeStr(v)?;
+            i += 1
+        }
+        f.writeStr("]")
     }
 }

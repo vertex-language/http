@@ -1,17 +1,20 @@
-//! Lightweight HTTP URL parsing and relative resolution.
+//! Lightweight HTTP URL parsing and relative resolution with zero-alloc
+//! `SmallStr` / `Bytes`-backed components.
 
 package http
 
+import { fromUtf8Unchecked } from "str"
+import { Bytes } from "bytes"
 import { Debug, Display, Formatter, Result as FmtResult } from "fmt"
 
 /// A parsed HTTP/HTTPS URL (or origin-form request target on the server side).
 @derive(Clone, PartialEq, Eq, Debug)
 public struct Url {
-    scheme: string
-    host: string
+    scheme: SmallStr
+    host: SmallStr
     port: Option<uint16>
-    path: string
-    query: Option<string>
+    path: SmallStr
+    query: Option<SmallStr>
 }
 
 implement Url {
@@ -20,7 +23,7 @@ implement Url {
         let Some(sep) = raw.find("://") else {
             return Err(Error.fromString(ErrorKind.InvalidUrl, format("missing scheme in URL `{raw}`")))
         }
-        let scheme = toAsciiLower(raw.slice(0, sep))
+        let scheme = SmallStr.fromStrLower(raw.slice(0, sep))
         if scheme.asStr() != "http" && scheme.asStr() != "https" {
             return Err(Error.fromString(ErrorKind.UnsupportedScheme, format("unsupported URL scheme `{scheme}`")))
         }
@@ -61,10 +64,100 @@ implement Url {
         let (path, query) = splitPathQuery(target)
         let (host, port) = match hostHeader {
             Some(h) if !h.trim().isEmpty() => parseAuthority(h.trim(), h)?
-            _ => (String.new(), None)
+            _ => (SmallStr.empty(), None)
         }
         Ok(Url {
-            scheme: String.from("http"),
+            scheme: SmallStr.fromStr("http"),
+            host,
+            port,
+            path,
+            query,
+        })
+    }
+
+    /// Zero-allocation server-side target parser operating directly on byte
+    /// spans inside a validated `rawHead: Bytes` buffer.
+    package func fromTargetBytes(
+        rawHead: &Bytes,
+        targetStart: uint,
+        targetEnd: uint,
+        hostSpan: Option<(uint, uint)>,
+    ) -> HttpResult<Url> {
+        let raw = rawHead.asSlice()
+        let tLen = targetEnd - targetStart
+        if tLen == 0 {
+            return Err(Error.new(ErrorKind.InvalidHttp, "empty request target"))
+        }
+        // Absolute-form target (`http://...` or `https://...`).
+        let first = raw[targetStart]
+        if first != 47 {
+            if tLen == 1 && first == 42 {
+                // `*` (OPTIONS *)
+            } else {
+                let targetStr = unsafe { fromUtf8Unchecked(&raw[targetStart..targetEnd]) }
+                if targetStr.startsWith("http://") || targetStr.startsWith("https://") {
+                    return Url.parse(targetStr)
+                }
+                return Err(Error.fromString(ErrorKind.InvalidHttp, format("invalid request target `{targetStr}`")))
+            }
+        }
+
+        // Split path and optional query inside targetStart..targetEnd.
+        var qPos: Option<uint> = None
+        var i = targetStart
+        while i < targetEnd {
+            if raw[i] == 63 { // '?'
+                qPos = Some(i)
+                break
+            }
+            i += 1
+        }
+        let (path, query) = match qPos {
+            Some(q) => {
+                let p = if q == targetStart {
+                    SmallStr.fromStr("/")
+                } else {
+                    SmallStr.fromValidatedBytes(rawHead, targetStart, q)
+                }
+                (p, Some(SmallStr.fromValidatedBytes(rawHead, q + 1, targetEnd)))
+            }
+            None => (SmallStr.fromValidatedBytes(rawHead, targetStart, targetEnd), None)
+        }
+
+        // Parse optional Host header span into (host, port) with zero allocs.
+        let (host, port) = match hostSpan {
+            Some((hs, he)) if he > hs => {
+                if raw[hs] == 91 { // '[' IPv6 literal
+                    let hStr = unsafe { fromUtf8Unchecked(&raw[hs..he]) }
+                    parseAuthority(hStr, hStr)?
+                } else {
+                    var colon: Option<uint> = None
+                    var k = he
+                    while k > hs {
+                        k -= 1
+                        if raw[k] == 58 { // ':'
+                            colon = Some(k)
+                            break
+                        }
+                    }
+                    match colon {
+                        Some(c) => {
+                            if c == hs {
+                                let hStr = unsafe { fromUtf8Unchecked(&raw[hs..he]) }
+                                return Err(Error.fromString(ErrorKind.InvalidUrl, format("empty host in `{hStr}`")))
+                            }
+                            let p = parsePortBytes(&raw[(c + 1)..he])?
+                            (SmallStr.fromValidatedBytes(rawHead, hs, c), Some(p))
+                        }
+                        None => (SmallStr.fromValidatedBytes(rawHead, hs, he), None)
+                    }
+                }
+            }
+            _ => (SmallStr.empty(), None)
+        }
+
+        Ok(Url {
+            scheme: SmallStr.fromStr("http"),
             host,
             port,
             path,
@@ -107,7 +200,7 @@ implement Url {
         let formattedHost = if self.host.asStr().contains(":") && !self.host.asStr().startsWith("[") {
             format("[{}]", self.host)
         } else {
-            self.host.clone()
+            String.from(self.host.asStr())
         }
         match self.port {
             Some(p) if p != defaultPort => format("{formattedHost}:{p}")
@@ -119,7 +212,7 @@ implement Url {
     public func requestTarget(&self) -> string {
         match &self.query {
             Some(q) => format("{}?{q}", self.path)
-            None => self.path.clone()
+            None => String.from(self.path.asStr())
         }
     }
 
@@ -152,7 +245,7 @@ implement Url {
                 host: self.host.clone(),
                 port: self.port,
                 path: self.path.clone(),
-                query: Some(String.from(q)),
+                query: Some(SmallStr.fromStr(q)),
             })
         }
         // Relative path: resolve against the directory of `self.path`.
@@ -182,27 +275,47 @@ implement Display for Url {
     }
 }
 
-func splitPathQuery(tail: &string) -> (string, Option<string>) {
+func parsePortBytes(b: &[uint8]) -> HttpResult<uint16> {
+    if b.isEmpty() || b.len() > 5 {
+        return Err(Error.new(ErrorKind.InvalidUrl, "invalid port in Host header"))
+    }
+    var val: uint32 = 0
+    var i: uint = 0
+    while i < b.len() {
+        let d = b[i]
+        if d < 48 || d > 57 {
+            return Err(Error.new(ErrorKind.InvalidUrl, "invalid port in Host header"))
+        }
+        val = val * 10 + ((d - 48) as uint32)
+        i += 1
+    }
+    if val > 65535 {
+        return Err(Error.new(ErrorKind.InvalidUrl, "port out of range in Host header"))
+    }
+    Ok(val as uint16)
+}
+
+func splitPathQuery(tail: &string) -> (SmallStr, Option<SmallStr>) {
     if tail.isEmpty() {
-        return (String.from("/"), None)
+        return (SmallStr.fromStr("/"), None)
     }
     match tail.find("?") {
         Some(i) => {
             let p = tail.slice(0, i)
-            let path = if p.isEmpty() { String.from("/") } else { String.from(p) }
-            let query = String.from(tail.slice(i + 1, tail.len()))
+            let path = if p.isEmpty() { SmallStr.fromStr("/") } else { SmallStr.fromStr(p) }
+            let query = SmallStr.fromStr(tail.slice(i + 1, tail.len()))
             (path, Some(query))
         }
-        None => (String.from(tail), None)
+        None => (SmallStr.fromStr(tail), None)
     }
 }
 
-func parseAuthority(auth: &string, raw: &string) -> HttpResult<(string, Option<uint16>)> {
+func parseAuthority(auth: &string, raw: &string) -> HttpResult<(SmallStr, Option<uint16>)> {
     if auth.startsWith("[") {
         let Some(endBracket) = auth.find("]") else {
             return Err(Error.fromString(ErrorKind.InvalidUrl, format("unclosed IPv6 literal in `{raw}`")))
         }
-        let host = String.from(auth.slice(1, endBracket))
+        let host = SmallStr.fromStr(auth.slice(1, endBracket))
         let rest = auth.slice(endBracket + 1, auth.len())
         if rest.isEmpty() {
             return Ok((host, None))
@@ -217,7 +330,7 @@ func parseAuthority(auth: &string, raw: &string) -> HttpResult<(string, Option<u
     } else {
         match auth.rfind(":") {
             Some(colon) => {
-                let host = String.from(auth.slice(0, colon))
+                let host = SmallStr.fromStr(auth.slice(0, colon))
                 let portStr = auth.slice(colon + 1, auth.len())
                 if host.isEmpty() {
                     return Err(Error.fromString(ErrorKind.InvalidUrl, format("empty host in `{raw}`")))
@@ -227,7 +340,7 @@ func parseAuthority(auth: &string, raw: &string) -> HttpResult<(string, Option<u
                     Err(_) => Err(Error.fromString(ErrorKind.InvalidUrl, format("invalid port `{portStr}` in `{raw}`")))
                 }
             }
-            None => Ok((String.from(auth), None))
+            None => Ok((SmallStr.fromStr(auth), None))
         }
     }
 }

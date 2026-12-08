@@ -74,6 +74,23 @@ func headerMapCaseInsensitiveAndMultiValue() {
     h.remove("Set-Cookie")
     assertEq(h.containsKey("set-cookie"), false)
     assertEq(h.len(), 1)
+
+    // Overflow past 8 inline header slots + remove across inline/overflow boundary.
+    var big = HeaderMap.new()
+    var n: uint = 0
+    while n < 12 {
+        let k = format("x-hdr-{n}")
+        let v = format("value-number-{n}-with-extra-padding-past-30-bytes")
+        big.insert(k.asStr(), v.asStr())
+        n += 1
+    }
+    assertEq(big.len(), 12)
+    assertEq(big.get("X-HDR-0"), Some("value-number-0-with-extra-padding-past-30-bytes"))
+    assertEq(big.get("x-hdr-11"), Some("value-number-11-with-extra-padding-past-30-bytes"))
+    big.remove("x-hdr-2")
+    assertEq(big.len(), 11)
+    assertEq(big.get("x-hdr-2"), None)
+    assertEq(big.get("x-hdr-9"), Some("value-number-9-with-extra-padding-past-30-bytes"))
 }
 
 @test
@@ -271,6 +288,19 @@ async func duplexKeepAliveChunkedAndBadRequest() {
     assertEq(h10Head.headers.get("connection"), Some("keep-alive"))
     c6.close().await.unwrap()
     srv6.await
+
+    // Long path + query (> 30 bytes) + > 8 request headers exercises zero-copy Bytes spans & overflow.
+    var (c7, s7) = io.duplex(8192)
+    let srv7 = task.spawn(async {
+        let _ = serveConnection(s7, &duplexRouter).await
+    })
+    let longReq = "GET /hello?param=this_is_a_very_long_query_string_past_thirty_bytes HTTP/1.1\r\nHost: duplex.example.com:8080\r\nX-1: a\r\nX-2: b\r\nX-3: c\r\nX-4: d\r\nX-5: e\r\nX-6: f\r\nX-7: g\r\nX-8: h\r\nX-User: zero-copy-header-value-exceeding-30-bytes\r\nConnection: close\r\n\r\n"
+    c7.writeAll(longReq.asBytes()).await.unwrap()
+    var longResp = String.new()
+    c7.readText(&mut longResp).await.unwrap()
+    srv7.await
+    assert(longResp.asStr().startsWith("HTTP/1.1 200 OK\r\n"))
+    assert(longResp.asStr().endsWith("\r\n\r\nhi zero-copy-header-value-exceeding-30-bytes"))
 }
 
 // --- 3. Live TCP loopback tests (async + blocking clients + redirects) ---
