@@ -5,9 +5,11 @@ package http
 
 import { Reader, Writer, Slice as IoSlice } from "io"
 import { Bytes, ByteBuffer } from "bytes"
-import { Listener, TcpListener, ToSocketAddresses } from "net"
+import { Listener, TcpListener, TcpStream, ToSocketAddresses } from "net"
 import { Either } from "future"
+import "channel"
 import "task"
+import "thread"
 
 /// Bodies larger than this threshold are written via `writeVectored` (`writev`)
 /// when the write buffer has no queued pipelined responses, avoiding a body copy.
@@ -220,16 +222,9 @@ public async func serveWithShutdown<
     }
 }
 
-/// Binds a `TcpListener` on `addr` and serves HTTP/1.1 requests with `handler`,
-/// setting `TCP_NODELAY` on each accepted TCP socket.
-///
-/// ```vertex
-/// async func hello(req: http.Request) -> http.Response {
-///     http.Response.fromText(format("hello {}", req.path()))
-/// }
-/// http.serve(":8080", hello).await?
-/// ```
-public async func serve<
+/// Binds a `TcpListener` on `addr` and serves HTTP/1.1 requests on the shared
+/// work-stealing executor (useful for workloads with unpredictable CPU spikes).
+public async func serveWorkStealing<
     A: ToSocketAddresses,
     F: Fn(Request) -> Fut + Send + Sync + static,
     Fut: Future<Output = Response> + Send,
@@ -246,5 +241,145 @@ public async func serve<
         task.spawn(async {
             let _ = serveConnection(stream, &*h).await
         })
+    }
+}
+
+/// Binds on `addr` and serves HTTP/1.1 requests with `handler` using a
+/// shared-nothing **thread-per-core** architecture by default:
+///
+/// - Each CPU core runs its own `task.runLocal` loop with an isolated
+///   `kqueue` / `epoll` reactor and unsynchronized local task queue.
+/// - On Linux, each worker binds its own `SO_REUSEPORT` `TcpListener` so the
+///   kernel distributes incoming connections directly across cores.
+/// - On macOS/BSD (where `SO_REUSEPORT` does not load-balance), one acceptor
+///   thread distributes accepted sockets round-robin across worker channels;
+///   each socket registers lazily on its assigned core's private `kqueue` on
+///   first read and stays pinned to that core for its entire lifetime.
+///
+/// ```vertex
+/// async func hello(req: http.Request) -> http.Response {
+///     http.Response.fromText(format("hello {}", req.path()))
+/// }
+/// http.serve(":8080", hello).await?
+/// ```
+@cfg(any(target_os = "linux", target_os = "android"))
+public async func serve<
+    A: ToSocketAddresses,
+    F: Fn(Request) -> Fut + Send + Sync + static,
+    Fut: Future<Output = Response> + static,
+>(
+    addr: A,
+    handler: F,
+) -> HttpResult<()> {
+    let first = TcpListener.bindReusePort(addr).await?
+    let boundAddr = first.localAddress()?
+    var numWorkers = thread.availableParallelism()
+    if numWorkers == 0 {
+        numWorkers = 1
+    }
+    var listeners: Vec<TcpListener> = Vec.withCapacity(numWorkers)
+    listeners.push(first)
+    var i: uint = 1
+    while i < numWorkers {
+        listeners.push(TcpListener.bindReusePortBlocking(boundAddr)?)
+        i += 1
+    }
+
+    let shared = Arc.new(handler)
+    let (errTx, errRx) = channel.unbounded<Error>()
+    for listener in listeners {
+        let h = shared.clone()
+        let tx = errTx.clone()
+        thread.spawnDetached(func() {
+            task.runLocal(async {
+                loop {
+                    match listener.accept().await {
+                        Ok((stream, _)) => {
+                            let _ = stream.setNoDelay(true)
+                            let connH = h.clone()
+                            task.spawnLocal(async {
+                                let _ = serveConnection(stream, &*connH).await
+                            })
+                        }
+                        Err(e) => {
+                            let _ = tx.trySend(Error.fromIo(e))
+                            return
+                        }
+                    }
+                }
+            })
+        })
+    }
+    match errRx.recv().await {
+        Ok(e) => Err(e)
+        Err(_) => Ok(())
+    }
+}
+
+/// Thread-per-core `http.serve` for macOS / BSD (round-robin acceptor -> per-core
+/// `task.runLocal` workers with isolated `kqueue` reactors).
+@cfg(not(any(target_os = "linux", target_os = "android")))
+public async func serve<
+    A: ToSocketAddresses,
+    F: Fn(Request) -> Fut + Send + Sync + static,
+    Fut: Future<Output = Response> + static,
+>(
+    addr: A,
+    handler: F,
+) -> HttpResult<()> {
+    let listener = TcpListener.bind(addr).await?
+    var numWorkers = thread.availableParallelism()
+    if numWorkers == 0 {
+        numWorkers = 1
+    }
+    let shared = Arc.new(handler)
+    var senders: Vec<channel.Sender<TcpStream>> = Vec.withCapacity(numWorkers)
+    var i: uint = 0
+    while i < numWorkers {
+        let (tx, rx) = channel.unbounded<TcpStream>()
+        senders.push(tx)
+        let h = shared.clone()
+        thread.spawnDetached(func() {
+            task.runLocal(async {
+                loop {
+                    match rx.recv().await {
+                        Ok(stream) => {
+                            let connH = h.clone()
+                            task.spawnLocal(async {
+                                let _ = serveConnection(stream, &*connH).await
+                            })
+                        }
+                        Err(_) => return
+                    }
+                }
+            })
+        })
+        i += 1
+    }
+
+    let (errTx, errRx) = channel.unbounded<Error>()
+    thread.spawnDetached(func() {
+        var next: uint = 0
+        loop {
+            match listener.acceptBlocking() {
+                Ok((stream, _)) => {
+                    let _ = stream.setNoDelay(true)
+                    let idx = next % numWorkers
+                    next = next.wrappingAdd(1)
+                    if senders[idx].trySend(stream).isErr() {
+                        return
+                    }
+                }
+                Err(e) => {
+                    let _ = errTx.trySend(Error.fromIo(e))
+                    return
+                }
+            }
+        }
+    })
+
+    match errRx.recv().await {
+        Ok(e) => Err(e)
+        Err(_) => Ok(())
     }
 }

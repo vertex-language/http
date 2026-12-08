@@ -12,6 +12,7 @@ import { Reader, Writer } from "io"
 import { TcpListener } from "net"
 import { Duration } from "time"
 import "io"
+import "future"
 import "task"
 import "thread"
 import "channel"
@@ -387,4 +388,41 @@ async func liveTcpAsyncBlockingRedirectsAndShutdown() {
     // 5. Clean shutdown.
     stopTx.send(()).await.unwrap()
     serverTask.await
+}
+
+@test
+async func threadPerCoreRunLocalAndReusePort() {
+    let listener = TcpListener.bindReusePort("127.0.0.1:0").await.unwrap()
+    let addr = listener.localAddress().unwrap()
+    let base = format("http://{addr}")
+    let (stopTx, stopRx) = channel.bounded<()>(1)
+
+    let worker = thread.spawn(func() {
+        task.runLocal(async {
+            let stopFut = async { let _ = stopRx.recv().await }
+            var pinnedStop = Box.pin(stopFut)
+            loop {
+                match task.select(listener.accept(), &mut pinnedStop).await {
+                    future.Either.Left(accepted) => {
+                        let (stream, _) = accepted.unwrap()
+                        let _ = stream.setNoDelay(true)
+                        task.spawnLocal(async {
+                            let _ = serveConnection(stream, &testServerHandler).await
+                        })
+                    }
+                    future.Either.Right(_) => return
+                }
+            }
+        })
+    })
+
+    // Fire several concurrent requests into the thread-local reactor.
+    let u1 = format("{base}/hello?core=1")
+    let u2 = format("{base}/hello?core=2")
+    let (r1, r2) = task.join(http.get(u1.asStr()), http.get(u2.asStr())).await
+    assertEq(r1.unwrap().text().unwrap().asStr(), "hello:core=1")
+    assertEq(r2.unwrap().text().unwrap().asStr(), "hello:core=2")
+
+    stopTx.send(()).await.unwrap()
+    worker.join().unwrap()
 }
