@@ -57,21 +57,49 @@ package struct ParsedServerRequest {
     package keepAlive: bool
 }
 
-/// Finds the first index of `\r\n` in `buf` starting at `from` using SIMD-backed
-/// libc `memchr`.
+/// Finds the next `'\n'` (0x0A) at or after `pos` using 64-bit SWAR for short
+/// slices (avoiding libc PLT call overhead on small header lines) and libc
+/// `memchr` (NEON / AVX2) for longer slices.
+func findLfFast(buf: &[uint8], pos: uint) -> Option<uint> {
+    let len = buf.len()
+    let rem = len - pos
+    let base = buf.asPtr()
+    if rem > 64 {
+        let found = unsafe { memchr(base.add(pos), 10, rem) }
+        if found.isNull() {
+            return None
+        }
+        return Some((found as uint) - (base as uint))
+    }
+    var i = pos
+    while i + 8 <= len {
+        let w = unsafe { loadU64Unaligned(base.add(i)) }
+        let m = swarHasZero(w ^ 0x0A0A0A0A0A0A0A0A)
+        if m != 0 {
+            return Some(i + ((m.trailingZeros() as uint) >> 3))
+        }
+        i += 8
+    }
+    while i < len {
+        if buf[i] == 10 {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+/// Finds the first index of `\r\n` in `buf` starting at `from`.
 package func findCrlf(buf: &[uint8], from: uint) -> Option<uint> {
     let len = buf.len()
     if len < from + 2 {
         return None
     }
-    let base = buf.asPtr()
     var pos = from + 1
     while pos < len {
-        let found = unsafe { memchr(base.add(pos), 10, len - pos) }
-        if found.isNull() {
+        let Some(idx) = findLfFast(buf, pos) else {
             return None
         }
-        let idx = (found as uint) - (base as uint)
         if buf[idx - 1] == 13 {
             return Some(idx - 1)
         }
@@ -87,14 +115,11 @@ package func findHeaderEnd(buf: &[uint8]) -> Option<uint> {
     if len < 4 {
         return None
     }
-    let base = buf.asPtr()
     var pos: uint = 3
     while pos < len {
-        let found = unsafe { memchr(base.add(pos), 10, len - pos) }
-        if found.isNull() {
+        let Some(idx) = findLfFast(buf, pos) else {
             return None
         }
-        let idx = (found as uint) - (base as uint)
         if buf[idx - 1] == 13 && buf[idx - 2] == 10 && buf[idx - 3] == 13 {
             return Some(idx + 1)
         }
@@ -103,11 +128,20 @@ package func findHeaderEnd(buf: &[uint8]) -> Option<uint> {
     None
 }
 
-/// Checks whether a byte slice is pure ASCII (`< 128`) and therefore valid UTF-8
-/// without needing a full UTF-8 validation pass.
+/// Checks whether a byte slice is pure ASCII (`< 128`) using 64-bit SWAR
+/// (8 bytes/iteration) and falls back to `fromUtf8` only if any high bit is set.
 func validateUtf8Fast(bytes: &[uint8]) -> bool {
+    let len = bytes.len()
+    let base = bytes.asPtr()
     var i: uint = 0
-    while i < bytes.len() {
+    while i + 8 <= len {
+        let w = unsafe { loadU64Unaligned(base.add(i)) }
+        if (w & 0x8080808080808080) != 0 {
+            return fromUtf8(bytes).isOk()
+        }
+        i += 8
+    }
+    while i < len {
         if bytes[i] >= 128 {
             return fromUtf8(bytes).isOk()
         }
@@ -270,11 +304,8 @@ package func parseRequestHeadBytes(rawHead: Bytes) -> HttpResult<ParsedServerReq
             valEnd -= 1
         }
         let valBytes = &buf[valStart..valEnd]
-        if !isValidHeaderValueBytes(valBytes) {
-            return Err(Error.new(ErrorKind.InvalidHeader, "invalid characters in header value"))
-        }
-        if !validateUtf8Fast(valBytes) {
-            return Err(Error.new(ErrorKind.InvalidHeader, "header line is not valid UTF-8"))
+        if !validateHeaderValueFast(valBytes) {
+            return Err(Error.new(ErrorKind.InvalidHeader, "invalid header value"))
         }
 
         let kind = HeaderKind.fromBytes(nameBytes)
