@@ -65,6 +65,12 @@ func headerMapCaseInsensitiveAndMultiValue() {
     assertEq(cookies[0], "a=1")
     assertEq(cookies[1], "b=2")
 
+    // Replacing a multi-value header in place removes all duplicates.
+    h.insert("SET-COOKIE", "only=1")
+    let replaced = h.getAll("set-cookie")
+    assertEq(replaced.len(), 1)
+    assertEq(replaced[0], "only=1")
+
     h.remove("Set-Cookie")
     assertEq(h.containsKey("set-cookie"), false)
     assertEq(h.len(), 1)
@@ -188,6 +194,83 @@ async func duplexKeepAliveChunkedAndBadRequest() {
     c3.readText(&mut badResp).await.unwrap()
     srv3.await
     assert(badResp.asStr().startsWith("HTTP/1.1 400 Bad Request\r\n"))
+
+    // Pipelined HTTP/1.1 requests sent in a single write + Date header check.
+    var (c4, s4) = io.duplex(16384)
+    let srv4 = task.spawn(async {
+        let _ = serveConnection(s4, &duplexRouter).await
+    })
+    let pipelined = "GET /hello HTTP/1.1\r\nHost: duplex\r\nX-User: one\r\n\r\nGET /hello HTTP/1.1\r\nHost: duplex\r\nX-User: two\r\n\r\nGET /hello HTTP/1.1\r\nHost: duplex\r\nX-User: three\r\nConnection: close\r\n\r\n"
+    c4.writeAll(pipelined.asBytes()).await.unwrap()
+    var pipeBuf = ByteBuffer.new()
+    var gotCount: uint = 0
+    let expectedBodies = ["hi one", "hi two", "hi three"]
+    while gotCount < 3 {
+        let head = loop {
+            if let Some((h, consumed)) = parseResponseHead(pipeBuf.asSlice(), false).unwrap() {
+                pipeBuf.advance(consumed)
+                break h
+            }
+            let n = c4.readBuf(&mut pipeBuf).await.unwrap()
+            assert(n > 0)
+        }
+        assertEq(head.status, StatusCode.OK)
+        let date = head.headers.get("date").unwrap()
+        assertEq(date.len(), 29)
+        assert(date.endsWith(" GMT"))
+        let expectedLen = match head.bodyMode {
+            BodyMode.Fixed(n) => n as uint
+            _ => panic("expected fixed length body")
+        }
+        while pipeBuf.len() < expectedLen {
+            let n = c4.readBuf(&mut pipeBuf).await.unwrap()
+            assert(n > 0)
+        }
+        let body = pipeBuf.splitTo(expectedLen)
+        assertEq(body.asSlice(), expectedBodies[gotCount].asBytes())
+        gotCount += 1
+    }
+    srv4.await
+
+    // Large body (> 4096 bytes) exercises writeVectored path.
+    var (c5, s5) = io.duplex(65536)
+    let srv5 = task.spawn(async {
+        let _ = serveConnection(s5, &duplexRouter).await
+    })
+    var big = ByteBuffer.withCapacity(8192)
+    var bi: uint = 0
+    while bi < 8192 {
+        big.push(65 + (bi % 26) as uint8)
+        bi += 1
+    }
+    let bigBytes = big.freeze()
+    let bigReq = Request.post("http://duplex/echo").unwrap().withBody(bigBytes.clone())
+    var bigReadBuf = ByteBuffer.new()
+    let (bigRes, _) = sendOverWithBuffer(&mut c5, &mut bigReadBuf, &bigReq, false, DEFAULT_MAX_BODY_BYTES).await.unwrap()
+    assertEq(bigRes.status(), StatusCode.OK)
+    assertEq(bigRes.body().len(), 8192)
+    assertEq(bigRes.body().asSlice(), bigBytes.asSlice())
+    srv5.await
+
+    // HTTP/1.0 with Connection: Keep-Alive must echo `connection: keep-alive`.
+    var (c6, s6) = io.duplex(4096)
+    let srv6 = task.spawn(async {
+        let _ = serveConnection(s6, &duplexRouter).await
+    })
+    c6.writeAll("GET /hello HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n".asBytes()).await.unwrap()
+    var h10Buf = ByteBuffer.new()
+    let h10Head = loop {
+        if let Some((h, consumed)) = parseResponseHead(h10Buf.asSlice(), false).unwrap() {
+            h10Buf.advance(consumed)
+            break h
+        }
+        let n = c6.readBuf(&mut h10Buf).await.unwrap()
+        assert(n > 0)
+    }
+    assertEq(h10Head.status, StatusCode.OK)
+    assertEq(h10Head.headers.get("connection"), Some("keep-alive"))
+    c6.close().await.unwrap()
+    srv6.await
 }
 
 // --- 3. Live TCP loopback tests (async + blocking clients + redirects) ---

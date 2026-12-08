@@ -27,8 +27,21 @@ package func eqIgnoreAsciiCase(a: &string, b: &string) -> bool {
 
 package func toAsciiLower(s: &string) -> string {
     let bytes = s.asBytes()
-    var out = String.withCapacity(bytes.len())
+    var hasUpper = false
     var i: uint = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c >= 65 && c <= 90 {
+            hasUpper = true
+            break
+        }
+        i += 1
+    }
+    if !hasUpper {
+        return String.from(s)
+    }
+    var out = String.withCapacity(bytes.len())
+    i = 0
     while i < bytes.len() {
         var c = bytes[i]
         if c >= 65 && c <= 90 { c += 32 }
@@ -303,14 +316,30 @@ implement HeaderMap {
     public func len(&self) -> uint { self.fields.len() }
     public func isEmpty(&self) -> bool { self.fields.isEmpty() }
 
-    /// Replaces any existing entries with `name` (case-insensitive) and inserts
-    /// `(name, value)`.
+    /// Replaces any existing entries with `name` (case-insensitive) in place
+    /// and inserts `(name, value)` without allocating a replacement `Vec`.
     public func insert(&mut self, name: &string, value: &string) {
-        self.remove(name)
-        self.fields.push(HeaderField {
-            name: toAsciiLower(name),
-            value: String.from(value),
-        })
+        var replaced = false
+        var i: uint = 0
+        while i < self.fields.len() {
+            if eqIgnoreAsciiCase(self.fields[i].name.asStr(), name) {
+                if !replaced {
+                    self.fields[i].value = String.from(value)
+                    replaced = true
+                    i += 1
+                } else {
+                    let _ = self.fields.remove(i)
+                }
+            } else {
+                i += 1
+            }
+        }
+        if !replaced {
+            self.fields.push(HeaderField {
+                name: toAsciiLower(name),
+                value: String.from(value),
+            })
+        }
     }
 
     /// Appends `(name, value)` without removing existing entries with the same
@@ -351,17 +380,16 @@ implement HeaderMap {
         self.get(name).isSome()
     }
 
-    /// Removes all entries matching `name` (case-insensitive).
+    /// Removes all entries matching `name` (case-insensitive) in place.
     public func remove(&mut self, name: &string) {
-        var kept: Vec<HeaderField> = Vec.withCapacity(self.fields.len())
         var i: uint = 0
         while i < self.fields.len() {
-            if !eqIgnoreAsciiCase(self.fields[i].name.asStr(), name) {
-                kept.push(self.fields[i].clone())
+            if eqIgnoreAsciiCase(self.fields[i].name.asStr(), name) {
+                let _ = self.fields.remove(i)
+            } else {
+                i += 1
             }
-            i += 1
         }
-        self.fields = kept
     }
 
     /// All header fields in insertion order.

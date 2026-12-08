@@ -7,6 +7,10 @@ package http
 import { fromUtf8 } from "str"
 import { Bytes, ByteBuffer } from "bytes"
 
+unsafe extern "C" {
+    func memchr(s: *const uint8, c: c_int, n: uint) -> *const uint8
+}
+
 /// Maximum accepted header block size (64 KiB).
 public const MAX_HEADER_BYTES: uint = 64 * 1024
 
@@ -41,18 +45,25 @@ public struct ResponseHead {
     public bodyMode: BodyMode
 }
 
-/// Finds the first index of `\r\n` in `buf` starting at `from`.
+/// Finds the first index of `\r\n` in `buf` starting at `from` using SIMD-backed
+/// libc `memchr`.
 func findCrlf(buf: &[uint8], from: uint) -> Option<uint> {
-    if buf.len() < from + 2 {
+    let len = buf.len()
+    if len < from + 2 {
         return None
     }
-    var i = from
-    let limit = buf.len() - 1
-    while i < limit {
-        if buf[i] == 13 && buf[i + 1] == 10 {
-            return Some(i)
+    let base = buf.asPtr()
+    var pos = from + 1
+    while pos < len {
+        let found = unsafe { memchr(base.add(pos), 10, len - pos) }
+        if found.isNull() {
+            return None
         }
-        i += 1
+        let idx = (found as uint) - (base as uint)
+        if buf[idx - 1] == 13 {
+            return Some(idx - 1)
+        }
+        pos = idx + 1
     }
     None
 }
@@ -60,16 +71,22 @@ func findCrlf(buf: &[uint8], from: uint) -> Option<uint> {
 /// Finds the end of the HTTP header block (`\r\n\r\n`), returning the byte
 /// index right after the terminating `\r\n\r\n`.
 func findHeaderEnd(buf: &[uint8]) -> Option<uint> {
-    if buf.len() < 4 {
+    let len = buf.len()
+    if len < 4 {
         return None
     }
-    var i: uint = 0
-    let limit = buf.len() - 3
-    while i < limit {
-        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
-            return Some(i + 4)
+    let base = buf.asPtr()
+    var pos: uint = 3
+    while pos < len {
+        let found = unsafe { memchr(base.add(pos), 10, len - pos) }
+        if found.isNull() {
+            return None
         }
-        i += 1
+        let idx = (found as uint) - (base as uint)
+        if buf[idx - 1] == 13 && buf[idx - 2] == 10 && buf[idx - 3] == 13 {
+            return Some(idx + 1)
+        }
+        pos = idx + 1
     }
     None
 }
@@ -121,35 +138,22 @@ func determineBodyMode(headers: &HeaderMap, isRequest: bool, status: Option<Stat
         }
     }
 
-    let teValues = headers.getAll("transfer-encoding")
-    let clValues = headers.getAll("content-length")
-
-    if !teValues.isEmpty() {
-        if !clValues.isEmpty() {
-            return Err(Error.new(ErrorKind.InvalidHttp, "message contains both Transfer-Encoding and Content-Length"))
-        }
-        var hasChunked = false
-        var i: uint = 0
-        while i < teValues.len() {
-            if containsIgnoreAsciiCase(teValues[i], "chunked") {
+    var hasTe = false
+    var hasChunked = false
+    var hasCl = false
+    var parsedLen: Option<uint64> = None
+    let entries = headers.entries()
+    var i: uint = 0
+    while i < entries.len() {
+        let name = entries[i].name.asStr()
+        if eqIgnoreAsciiCase(name, "transfer-encoding") {
+            hasTe = true
+            if containsIgnoreAsciiCase(entries[i].value.asStr(), "chunked") {
                 hasChunked = true
             }
-            i += 1
-        }
-        if hasChunked {
-            return Ok(BodyMode.Chunked)
-        }
-        if isRequest {
-            return Err(Error.new(ErrorKind.InvalidHttp, "unsupported Transfer-Encoding without chunked"))
-        }
-        return Ok(BodyMode.UntilEof)
-    }
-
-    if !clValues.isEmpty() {
-        var parsedLen: Option<uint64> = None
-        var i: uint = 0
-        while i < clValues.len() {
-            for part in clValues[i].split(",") {
+        } else if eqIgnoreAsciiCase(name, "content-length") {
+            hasCl = true
+            for part in entries[i].value.asStr().split(",") {
                 let trimmed = part.trim()
                 let n = match trimmed.parse<uint64>() {
                     Ok(v) => v
@@ -162,8 +166,24 @@ func determineBodyMode(headers: &HeaderMap, isRequest: bool, status: Option<Stat
                     _ => parsedLen = Some(n)
                 }
             }
-            i += 1
         }
+        i += 1
+    }
+
+    if hasTe {
+        if hasCl {
+            return Err(Error.new(ErrorKind.InvalidHttp, "message contains both Transfer-Encoding and Content-Length"))
+        }
+        if hasChunked {
+            return Ok(BodyMode.Chunked)
+        }
+        if isRequest {
+            return Err(Error.new(ErrorKind.InvalidHttp, "unsupported Transfer-Encoding without chunked"))
+        }
+        return Ok(BodyMode.UntilEof)
+    }
+
+    if hasCl {
         let len = parsedLen.unwrapOr(0)
         return Ok(if len == 0 { BodyMode.Empty } else { BodyMode.Fixed(len) })
     }
@@ -273,15 +293,18 @@ public func parseResponseHead(buf: &[uint8], requestWasHead: bool) -> HttpResult
 
 /// Whether a connection should stay open after this message (RFC 9112 §9.3).
 public func shouldKeepAlive(version: Version, headers: &HeaderMap) -> bool {
-    let conns = headers.getAll("connection")
+    let entries = headers.entries()
     var i: uint = 0
     var sawKeepAlive = false
-    while i < conns.len() {
-        if containsIgnoreAsciiCase(conns[i], "close") {
-            return false
-        }
-        if containsIgnoreAsciiCase(conns[i], "keep-alive") {
-            sawKeepAlive = true
+    while i < entries.len() {
+        if eqIgnoreAsciiCase(entries[i].name.asStr(), "connection") {
+            let v = entries[i].value.asStr()
+            if containsIgnoreAsciiCase(v, "close") {
+                return false
+            }
+            if containsIgnoreAsciiCase(v, "keep-alive") {
+                sawKeepAlive = true
+            }
         }
         i += 1
     }
@@ -291,20 +314,90 @@ public func shouldKeepAlive(version: Version, headers: &HeaderMap) -> bool {
     }
 }
 
+/// Appends an unsigned decimal integer directly into `out` with zero heap
+/// allocations.
+func appendUint(out: &mut ByteBuffer, var n: uint) {
+    if n == 0 {
+        out.push(48)
+        return
+    }
+    var digits: [uint8; 20] = [0; 20]
+    var pos: uint = 20
+    while n > 0 {
+        pos -= 1
+        digits[pos] = 48 + (n % 10) as uint8
+        n /= 10
+    }
+    out.extendFromSlice(&digits[pos..20])
+}
+
+/// Appends an HTTP status line directly into `out`, using static slices for
+/// common HTTP/1.1 statuses.
+func appendStatusLine(out: &mut ByteBuffer, version: Version, status: StatusCode) {
+    if version == Version.Http11 {
+        let code = status.asUint16()
+        if code == 200 { out.extendFromSlice("HTTP/1.1 200 OK\r\n".asBytes()); return }
+        if code == 404 { out.extendFromSlice("HTTP/1.1 404 Not Found\r\n".asBytes()); return }
+        if code == 204 { out.extendFromSlice("HTTP/1.1 204 No Content\r\n".asBytes()); return }
+        if code == 201 { out.extendFromSlice("HTTP/1.1 201 Created\r\n".asBytes()); return }
+        if code == 304 { out.extendFromSlice("HTTP/1.1 304 Not Modified\r\n".asBytes()); return }
+        if code == 302 { out.extendFromSlice("HTTP/1.1 302 Found\r\n".asBytes()); return }
+        if code == 301 { out.extendFromSlice("HTTP/1.1 301 Moved Permanently\r\n".asBytes()); return }
+        if code == 400 { out.extendFromSlice("HTTP/1.1 400 Bad Request\r\n".asBytes()); return }
+        if code == 401 { out.extendFromSlice("HTTP/1.1 401 Unauthorized\r\n".asBytes()); return }
+        if code == 403 { out.extendFromSlice("HTTP/1.1 403 Forbidden\r\n".asBytes()); return }
+        if code == 405 { out.extendFromSlice("HTTP/1.1 405 Method Not Allowed\r\n".asBytes()); return }
+        if code == 413 { out.extendFromSlice("HTTP/1.1 413 Payload Too Large\r\n".asBytes()); return }
+        if code == 500 { out.extendFromSlice("HTTP/1.1 500 Internal Server Error\r\n".asBytes()); return }
+        if code == 502 { out.extendFromSlice("HTTP/1.1 502 Bad Gateway\r\n".asBytes()); return }
+        if code == 503 { out.extendFromSlice("HTTP/1.1 503 Service Unavailable\r\n".asBytes()); return }
+    }
+    out.extendFromSlice(version.asStr().asBytes())
+    out.push(32)
+    appendUint(out, status.asUint16() as uint)
+    let reason = status.canonicalReason()
+    if !reason.isEmpty() {
+        out.push(32)
+        out.extendFromSlice(reason.asBytes())
+    }
+    out.extendFromSlice("\r\n".asBytes())
+}
+
 /// Encodes an HTTP/1.1 request to a `ByteBuffer`.
 public func encodeRequest(req: &Request, keepAlive: bool) -> HttpResult<ByteBuffer> {
     var out = ByteBuffer.withCapacity(256 + req.body.len())
     let target = req.url.requestTarget()
-    let line = format("{} {target} {}\r\n", req.method, req.version)
-    out.extendFromSlice(line.asBytes())
+    out.extendFromSlice(req.method.asStr().asBytes())
+    out.push(32)
+    out.extendFromSlice(target.asBytes())
+    out.push(32)
+    out.extendFromSlice(req.version.asStr().asBytes())
+    out.extendFromSlice("\r\n".asBytes())
 
-    if !req.headers.containsKey("host") {
+    var hasHost = false
+    var hasConn = false
+    var hasCl = false
+    var hasTe = false
+    let entries = req.headers.entries()
+    var i: uint = 0
+    while i < entries.len() {
+        let name = entries[i].name.asStr()
+        if eqIgnoreAsciiCase(name, "host") { hasHost = true }
+        else if eqIgnoreAsciiCase(name, "connection") { hasConn = true }
+        else if eqIgnoreAsciiCase(name, "content-length") { hasCl = true }
+        else if eqIgnoreAsciiCase(name, "transfer-encoding") { hasTe = true }
+        i += 1
+    }
+
+    if !hasHost {
         let host = req.url.hostHeader()
         if !host.isEmpty() {
-            out.extendFromSlice(format("host: {host}\r\n").asBytes())
+            out.extendFromSlice("host: ".asBytes())
+            out.extendFromSlice(host.asBytes())
+            out.extendFromSlice("\r\n".asBytes())
         }
     }
-    if !req.headers.containsKey("connection") {
+    if !hasConn {
         if keepAlive {
             out.extendFromSlice("connection: keep-alive\r\n".asBytes())
         } else {
@@ -315,18 +408,27 @@ public func encodeRequest(req: &Request, keepAlive: bool) -> HttpResult<ByteBuff
         || req.method == Method.Post
         || req.method == Method.Put
         || req.method == Method.Patch
-    if hasBody && !req.headers.containsKey("content-length") && !req.headers.containsKey("transfer-encoding") {
-        out.extendFromSlice(format("content-length: {}\r\n", req.body.len()).asBytes())
+    if hasBody && !hasCl && !hasTe {
+        out.extendFromSlice("content-length: ".asBytes())
+        appendUint(&mut out, req.body.len())
+        out.extendFromSlice("\r\n".asBytes())
     }
 
-    for field in req.headers.entries().iter() {
-        if !isValidToken(field.name.asStr()) {
-            return Err(Error.fromString(ErrorKind.InvalidHeader, format("invalid header name `{}`", field.name)))
+    i = 0
+    while i < entries.len() {
+        let name = entries[i].name.asStr()
+        let value = entries[i].value.asStr()
+        if !isValidToken(name) {
+            return Err(Error.fromString(ErrorKind.InvalidHeader, format("invalid header name `{name}`")))
         }
-        if !isValidHeaderValue(field.value.asStr()) {
-            return Err(Error.fromString(ErrorKind.InvalidHeader, format("invalid header value for `{}`", field.name)))
+        if !isValidHeaderValue(value) {
+            return Err(Error.fromString(ErrorKind.InvalidHeader, format("invalid header value for `{name}`")))
         }
-        out.extendFromSlice(format("{}: {}\r\n", field.name, field.value).asBytes())
+        out.extendFromSlice(name.asBytes())
+        out.extendFromSlice(": ".asBytes())
+        out.extendFromSlice(value.asBytes())
+        out.extendFromSlice("\r\n".asBytes())
+        i += 1
     }
     out.extendFromSlice("\r\n".asBytes())
     if !req.body.isEmpty() {
@@ -335,44 +437,91 @@ public func encodeRequest(req: &Request, keepAlive: bool) -> HttpResult<ByteBuff
     Ok(out)
 }
 
-/// Encodes an HTTP/1.1 response to a `ByteBuffer`.
-public func encodeResponse(res: &Response, keepAlive: bool, suppressBody: bool) -> HttpResult<ByteBuffer> {
-    var out = ByteBuffer.withCapacity(256 + res.body.len())
-    let reason = res.status.canonicalReason()
-    let statusLine = if reason.isEmpty() {
-        format("{} {}\r\n", res.version, res.status.asUint16())
-    } else {
-        format("{} {} {reason}\r\n", res.version, res.status.asUint16())
+/// Appends an encoded HTTP/1.1 response directly into `out` with zero heap
+/// allocations (beyond growing `out` if needed).
+///
+/// When `inlineBody` is `false` and the response has a non-empty body that is
+/// not suppressed, the body is omitted from `out` and this function returns
+/// `Ok(true)` so the caller can transmit header + body via `writeVectored`.
+package func encodeResponseInto(
+    out: &mut ByteBuffer,
+    res: &Response,
+    keepAlive: bool,
+    explicitKeepAlive: bool,
+    suppressBody: bool,
+    dateLine: Option<&[uint8]>,
+    inlineBody: bool,
+) -> HttpResult<bool> {
+    appendStatusLine(out, res.version, res.status)
+
+    var hasCl = false
+    var hasTe = false
+    var hasConn = false
+    var hasDate = false
+    let entries = res.headers.entries()
+    var i: uint = 0
+    while i < entries.len() {
+        let name = entries[i].name.asStr()
+        if eqIgnoreAsciiCase(name, "content-length") { hasCl = true }
+        else if eqIgnoreAsciiCase(name, "transfer-encoding") { hasTe = true }
+        else if eqIgnoreAsciiCase(name, "connection") { hasConn = true }
+        else if eqIgnoreAsciiCase(name, "date") { hasDate = true }
+        i += 1
     }
-    out.extendFromSlice(statusLine.asBytes())
 
     let noBodyStatus = res.status.isInformational()
         || res.status == StatusCode.NO_CONTENT
         || res.status == StatusCode.NOT_MODIFIED
-    if !noBodyStatus && !res.headers.containsKey("content-length") && !res.headers.containsKey("transfer-encoding") {
-        out.extendFromSlice(format("content-length: {}\r\n", res.body.len()).asBytes())
+    if !noBodyStatus && !hasCl && !hasTe {
+        out.extendFromSlice("content-length: ".asBytes())
+        appendUint(out, res.body.len())
+        out.extendFromSlice("\r\n".asBytes())
     }
-    if !res.headers.containsKey("connection") {
-        if keepAlive {
-            out.extendFromSlice("connection: keep-alive\r\n".asBytes())
-        } else {
+    if !hasConn {
+        if !keepAlive {
             out.extendFromSlice("connection: close\r\n".asBytes())
+        } else if explicitKeepAlive || res.version == Version.Http10 {
+            out.extendFromSlice("connection: keep-alive\r\n".asBytes())
         }
     }
 
-    for field in res.headers.entries().iter() {
-        if !isValidToken(field.name.asStr()) {
-            return Err(Error.fromString(ErrorKind.InvalidHeader, format("invalid header name `{}`", field.name)))
+    i = 0
+    while i < entries.len() {
+        let name = entries[i].name.asStr()
+        let value = entries[i].value.asStr()
+        if !isValidToken(name) {
+            return Err(Error.fromString(ErrorKind.InvalidHeader, format("invalid header name `{name}`")))
         }
-        if !isValidHeaderValue(field.value.asStr()) {
-            return Err(Error.fromString(ErrorKind.InvalidHeader, format("invalid header value for `{}`", field.name)))
+        if !isValidHeaderValue(value) {
+            return Err(Error.fromString(ErrorKind.InvalidHeader, format("invalid header value for `{name}`")))
         }
-        out.extendFromSlice(format("{}: {}\r\n", field.name, field.value).asBytes())
+        out.extendFromSlice(name.asBytes())
+        out.extendFromSlice(": ".asBytes())
+        out.extendFromSlice(value.asBytes())
+        out.extendFromSlice("\r\n".asBytes())
+        i += 1
+    }
+    if !hasDate {
+        if let Some(dl) = dateLine {
+            out.extendFromSlice(dl)
+        }
     }
     out.extendFromSlice("\r\n".asBytes())
+
     if !suppressBody && !noBodyStatus && !res.body.isEmpty() {
-        out.extendFromSlice(res.body.asSlice())
+        if inlineBody {
+            out.extendFromSlice(res.body.asSlice())
+            return Ok(false)
+        }
+        return Ok(true)
     }
+    Ok(false)
+}
+
+/// Encodes an HTTP/1.1 response to a `ByteBuffer`.
+public func encodeResponse(res: &Response, keepAlive: bool, suppressBody: bool) -> HttpResult<ByteBuffer> {
+    var out = ByteBuffer.withCapacity(256 + res.body.len())
+    let _ = encodeResponseInto(&mut out, res, keepAlive, false, suppressBody, None, true)?
     Ok(out)
 }
 
