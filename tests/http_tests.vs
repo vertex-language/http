@@ -1,0 +1,277 @@
+package http_tests
+
+import "http"
+import {
+    Client, Request, Response, Method, StatusCode, HeaderMap, Url, Version,
+    ErrorKind, BodyMode, ChunkDecoder, DEFAULT_MAX_BODY_BYTES,
+    parseRequestHead, parseResponseHead, encodeChunked,
+    serveConnection, serveWithShutdown, sendOverWithBuffer,
+} from "http"
+import { Bytes, ByteBuffer } from "bytes"
+import { Reader, Writer } from "io"
+import { TcpListener } from "net"
+import { Duration } from "time"
+import "io"
+import "task"
+import "thread"
+import "channel"
+
+// --- 1. Sans-I/O unit tests ---
+
+@test
+func urlParsingAndRedirectResolution() {
+    let u = Url.parse("http://example.com:8080/api/v1/items?limit=10#top").unwrap()
+    assertEq(u.scheme(), "http")
+    assertEq(u.host(), "example.com")
+    assertEq(u.effectivePort(), 8080)
+    assertEq(u.path(), "/api/v1/items")
+    assertEq(u.query(), Some("limit=10"))
+    assertEq(u.requestTarget().asStr(), "/api/v1/items?limit=10")
+    assertEq(u.hostHeader().asStr(), "example.com:8080")
+
+    let v6 = Url.parse("http://[::1]:9000/ping").unwrap()
+    assertEq(v6.host(), "::1")
+    assertEq(v6.socketAddress().asStr(), "[::1]:9000")
+    assertEq(v6.hostHeader().asStr(), "[::1]:9000")
+
+    let defPort = Url.parse("http://example.com").unwrap()
+    assertEq(defPort.effectivePort(), 80)
+    assertEq(defPort.path(), "/")
+    assertEq(defPort.hostHeader().asStr(), "example.com")
+
+    let r1 = u.resolve("/other?x=1").unwrap()
+    assertEq(format("{r1}").asStr(), "http://example.com:8080/other?x=1")
+    let r2 = u.resolve("next").unwrap()
+    assertEq(format("{r2}").asStr(), "http://example.com:8080/api/v1/next")
+    let r3 = u.resolve("http://other.test/ok").unwrap()
+    assertEq(format("{r3}").asStr(), "http://other.test/ok")
+    assertEq(Url.parse("ftp://bad").unwrapErr().kind(), ErrorKind.UnsupportedScheme)
+}
+
+@test
+func headerMapCaseInsensitiveAndMultiValue() {
+    var h = HeaderMap.new()
+    h.insert("Content-Type", "text/plain")
+    assertEq(h.get("content-type"), Some("text/plain"))
+    assertEq(h.get("CONTENT-TYPE"), Some("text/plain"))
+    h.insert("content-type", "application/json")
+    assertEq(h.get("Content-Type"), Some("application/json"))
+    assertEq(h.len(), 1)
+
+    h.append("Set-Cookie", "a=1")
+    h.append("set-cookie", "b=2")
+    let cookies = h.getAll("SET-COOKIE")
+    assertEq(cookies.len(), 2)
+    assertEq(cookies[0], "a=1")
+    assertEq(cookies[1], "b=2")
+
+    h.remove("Set-Cookie")
+    assertEq(h.containsKey("set-cookie"), false)
+    assertEq(h.len(), 1)
+}
+
+@test
+func sansIoParsingSmugglingAndChunkedOneByteAtATime() {
+    // Incremental head parsing returns None until `\r\n\r\n`.
+    let partial = "GET /hello HTTP/1.1\r\nHost: local\r\n".asBytes()
+    assert(parseRequestHead(partial).unwrap().isNone())
+
+    let full = "GET /hello?x=1 HTTP/1.1\r\nHost: local\r\nX-Custom: val\r\n\r\n".asBytes()
+    let (head, consumed) = parseRequestHead(full).unwrap().unwrap()
+    assertEq(consumed, full.len())
+    assertEq(head.method, Method.Get)
+    assertEq(head.target.asStr(), "/hello?x=1")
+    assertEq(head.version, Version.Http11)
+    assertEq(head.headers.get("x-custom"), Some("val"))
+    assertEq(head.bodyMode, BodyMode.Empty)
+
+    // Smuggling / invalid HTTP rejections.
+    let both = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n".asBytes()
+    assertEq(parseRequestHead(both).unwrapErr().kind(), ErrorKind.InvalidHttp)
+
+    let conflictCl = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 7\r\n\r\n".asBytes()
+    assertEq(parseRequestHead(conflictCl).unwrapErr().kind(), ErrorKind.InvalidHttp)
+
+    let noHost = "GET / HTTP/1.1\r\n\r\n".asBytes()
+    assertEq(parseRequestHead(noHost).unwrapErr().kind(), ErrorKind.InvalidHttp)
+
+    // Chunked decoder fed 1 byte at a time, with chunk extension and trailer.
+    let wire = "5;ext=foo\r\nhello\r\n7\r\n, world\r\n0\r\nX-Trailer: done\r\n\r\n".asBytes()
+    var dec = ChunkDecoder.new(1024)
+    var inBuf = ByteBuffer.new()
+    var outBuf = ByteBuffer.new()
+    var finished = false
+    var i: uint = 0
+    while i < wire.len() {
+        inBuf.push(wire[i])
+        finished = dec.decode(&mut inBuf, &mut outBuf).unwrap()
+        i += 1
+    }
+    assert(finished)
+    assertEq(inBuf.len(), 0)
+    assertEq(outBuf.asSlice(), "hello, world".asBytes())
+
+    // Round-trip encodeChunked -> ChunkDecoder.
+    let parts = ["first ".asBytes(), "second".asBytes()]
+    var encoded = encodeChunked(&parts)
+    var dec2 = ChunkDecoder.new(1024)
+    var out2 = ByteBuffer.new()
+    assert(dec2.decode(&mut encoded, &mut out2).unwrap())
+    assertEq(out2.asSlice(), "first second".asBytes())
+}
+
+// --- 2. In-memory io.duplex tests (no sockets) ---
+
+async func duplexRouter(req: Request) -> Response {
+    if req.path() == "/hello" {
+        return Response.fromText(format("hi {}", req.header("x-user").unwrapOr("guest")))
+    }
+    if req.path() == "/echo" {
+        return Response.ok()
+            .withHeader("x-method", req.method().asStr())
+            .withBody(req.intoBody())
+    }
+    if req.path() == "/empty" {
+        return Response.new(StatusCode.NO_CONTENT)
+    }
+    Response.notFound()
+}
+
+@test
+async func duplexKeepAliveChunkedAndBadRequest() {
+    // Keep-alive: 3 sequential requests over one in-memory duplex stream.
+    var (client, server) = io.duplex(4096)
+    let srv = task.spawn(async {
+        let _ = serveConnection(server, &duplexRouter).await
+    })
+    var readBuf = ByteBuffer.new()
+
+    let r1 = Request.get("http://duplex/hello").unwrap().withHeader("X-User", "ada")
+    let (res1, ka1) = sendOverWithBuffer(&mut client, &mut readBuf, &r1, true, DEFAULT_MAX_BODY_BYTES).await.unwrap()
+    assert(ka1)
+    assertEq(res1.status(), StatusCode.OK)
+    assertEq(res1.text().unwrap().asStr(), "hi ada")
+
+    let r2 = Request.post("http://duplex/echo").unwrap().withTextBody("stream payload")
+    let (res2, ka2) = sendOverWithBuffer(&mut client, &mut readBuf, &r2, true, DEFAULT_MAX_BODY_BYTES).await.unwrap()
+    assert(ka2)
+    assertEq(res2.header("x-method"), Some("POST"))
+    assertEq(res2.text().unwrap().asStr(), "stream payload")
+
+    let r3 = Request.head("http://duplex/hello").unwrap()
+    let (res3, ka3) = sendOverWithBuffer(&mut client, &mut readBuf, &r3, false, DEFAULT_MAX_BODY_BYTES).await.unwrap()
+    assert(!ka3)
+    assertEq(res3.status(), StatusCode.OK)
+    assertEq(res3.body().len(), 0)
+    srv.await
+
+    // Chunked request body sent raw to serveConnection.
+    var (c2, s2) = io.duplex(4096)
+    let srv2 = task.spawn(async {
+        let _ = serveConnection(s2, &duplexRouter).await
+    })
+    let chunkedReq = "POST /echo HTTP/1.1\r\nHost: duplex\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\npart\r\n4\r\n-two\r\n0\r\n\r\n"
+    c2.writeAll(chunkedReq.asBytes()).await.unwrap()
+    var rawResp = String.new()
+    c2.readText(&mut rawResp).await.unwrap()
+    srv2.await
+    assert(rawResp.asStr().startsWith("HTTP/1.1 200 OK\r\n"))
+    assert(rawResp.asStr().endsWith("\r\n\r\npart-two"))
+
+    // Malformed request -> 400 Bad Request.
+    var (c3, s3) = io.duplex(4096)
+    let srv3 = task.spawn(async {
+        let _ = serveConnection(s3, &duplexRouter).await
+    })
+    c3.writeAll("NOT_HTTP\r\n\r\n".asBytes()).await.unwrap()
+    var badResp = String.new()
+    c3.readText(&mut badResp).await.unwrap()
+    srv3.await
+    assert(badResp.asStr().startsWith("HTTP/1.1 400 Bad Request\r\n"))
+}
+
+// --- 3. Live TCP loopback tests (async + blocking clients + redirects) ---
+
+async func testServerHandler(req: Request) -> Response {
+    let path = req.path()
+    if path == "/hello" {
+        let q = req.query().unwrapOr("")
+        return Response.fromText(format("hello:{q}"))
+    }
+    if path == "/echo" {
+        return Response.ok()
+            .withHeader("x-seen-method", req.method().asStr())
+            .withBody(req.intoBody())
+    }
+    if path == "/redir-302" {
+        return Response.new(StatusCode.FOUND).withHeader("location", "/hello?from=302")
+    }
+    if path == "/redir-307" {
+        return Response.new(StatusCode.TEMPORARY_REDIRECT).withHeader("location", "/echo")
+    }
+    if path == "/loop" {
+        return Response.redirect("/loop")
+    }
+    Response.notFound()
+}
+
+@test
+async func liveTcpAsyncBlockingRedirectsAndShutdown() {
+    let listener = TcpListener.bind("127.0.0.1:0").await.unwrap()
+    let addr = listener.localAddress().unwrap()
+    let base = format("http://{addr}")
+
+    let (stopTx, stopRx) = channel.bounded<()>(1)
+    let serverTask = task.spawn(async {
+        let stopFut = async { let _ = stopRx.recv().await }
+        // `stopFut` isn't Unpin, box-pin it for `serveWithShutdown`.
+        let pinnedStop = Box.pin(stopFut)
+        serveWithShutdown(listener, testServerHandler, pinnedStop).await.unwrap()
+    })
+
+    // 1. Async GET, POST, 404.
+    let res1 = http.get(format("{base}/hello?lang=vertex").asStr()).await.unwrap()
+    assertEq(res1.status(), StatusCode.OK)
+    assertEq(res1.text().unwrap().asStr(), "hello:lang=vertex")
+
+    let client = Client.new().withTimeout(Duration.fromSecs(5))
+    let res2 = client.post(format("{base}/echo").asStr(), Bytes.from("posted data")).await.unwrap()
+    assertEq(res2.status(), StatusCode.OK)
+    assertEq(res2.header("x-seen-method"), Some("POST"))
+    assertEq(res2.text().unwrap().asStr(), "posted data")
+
+    let res404 = client.get(format("{base}/missing").asStr()).await.unwrap()
+    assertEq(res404.status(), StatusCode.NOT_FOUND)
+
+    // 2. Redirects: 302 -> GET, 307 preserves POST + body, loop -> TooManyRedirects.
+    let r302 = client.get(format("{base}/redir-302").asStr()).await.unwrap()
+    assertEq(r302.status(), StatusCode.OK)
+    assertEq(r302.text().unwrap().asStr(), "hello:from=302")
+
+    let r307 = client.post(format("{base}/redir-307").asStr(), Bytes.from("keep me")).await.unwrap()
+    assertEq(r307.status(), StatusCode.OK)
+    assertEq(r307.header("x-seen-method"), Some("POST"))
+    assertEq(r307.text().unwrap().asStr(), "keep me")
+
+    let loopErr = Client.new().withMaxRedirects(3).get(format("{base}/loop").asStr()).await.unwrapErr()
+    assertEq(loopErr.kind(), ErrorKind.TooManyRedirects)
+
+    // 3. Concurrent requests against the same server.
+    let u1 = format("{base}/hello?n=1")
+    let u2 = format("{base}/hello?n=2")
+    let (c1, c2) = task.join(http.get(u1.asStr()), http.get(u2.asStr())).await
+    assertEq(c1.unwrap().text().unwrap().asStr(), "hello:n=1")
+    assertEq(c2.unwrap().text().unwrap().asStr(), "hello:n=2")
+
+    // 4. Blocking client (`http.getBlocking`) running off-runtime on a thread.
+    let blockingUrl = format("{base}/hello?mode=blocking")
+    let blockingText = task.spawnBlocking(func() -> string {
+        let r = http.getBlocking(blockingUrl.asStr()).unwrap()
+        r.text().unwrap()
+    }).await
+    assertEq(blockingText.asStr(), "hello:mode=blocking")
+
+    // 5. Clean shutdown.
+    stopTx.send(()).await.unwrap()
+    serverTask.await
+}
