@@ -1,4 +1,4 @@
-//! Async and blocking HTTP/1.1 clients built on the sans-I/O codec in `h1.vs`.
+// Async and blocking HTTP/1.1 clients built on the sans-I/O codec in `h1.vs`.
 
 package http
 

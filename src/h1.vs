@@ -1,6 +1,6 @@
-//! Sans-I/O HTTP/1.1 wire parser, chunked decoder/encoder, and serializer
-//! (RFC 9112). Zero I/O: takes bytes in, produces structured heads/bodies or
-//! encoded buffers out, driving both async and blocking transports.
+// Sans-I/O HTTP/1.1 wire parser, chunked decoder/encoder, and serializer
+// (RFC 9112). Zero I/O: takes bytes in, produces structured heads/bodies or
+// encoded buffers out, driving both async and blocking transports.
 
 package http
 

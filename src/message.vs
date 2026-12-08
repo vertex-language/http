@@ -1,4 +1,4 @@
-//! HTTP `Request` and `Response` types and builders.
+// HTTP `Request` and `Response` types and builders.
 
 package http
 

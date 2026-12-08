@@ -1,5 +1,5 @@
-//! Lightweight HTTP URL parsing and relative resolution with zero-alloc
-//! `SmallStr` / `Bytes`-backed components.
+// Lightweight HTTP URL parsing and relative resolution with zero-alloc
+// `SmallStr` / `Bytes`-backed components.
 
 package http
 

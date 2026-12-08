@@ -1,5 +1,5 @@
-//! Zero-allocation, per-second cached RFC 9110 IMF-fixdate formatter
-//! (`date: Tue, 08 Dec 2026 05:03:49 GMT\r\n`, always 37 bytes).
+// Zero-allocation, per-second cached RFC 9110 IMF-fixdate formatter
+// (`date: Tue, 08 Dec 2026 05:03:49 GMT\r\n`, always 37 bytes).
 
 package http
 

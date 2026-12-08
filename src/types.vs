@@ -1,5 +1,5 @@
-//! Core HTTP types: `Method`, `Version`, `StatusCode`, and zero-copy inline
-//! `HeaderMap`.
+// Core HTTP types: `Method`, `Version`, `StatusCode`, and zero-copy inline
+// `HeaderMap`.
 
 package http
 

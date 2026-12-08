@@ -1,5 +1,5 @@
-//! Async HTTP/1.1 server built over `io.Reader` + `io.Writer` and
-//! `net.Listener`.
+// Async HTTP/1.1 server built over `io.Reader` + `io.Writer` and
+// `net.Listener`.
 
 package http
 

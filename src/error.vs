@@ -1,4 +1,4 @@
-//! HTTP error types (`http.Error` and `http.ErrorKind`).
+// HTTP error types (`http.Error` and `http.ErrorKind`).
 
 package http
 

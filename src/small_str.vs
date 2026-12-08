@@ -1,5 +1,5 @@
-//! Compact 32-byte string storage (`SmallStr`) avoiding heap allocations for
-//! short strings (≤ 30 bytes inline) and for slices of shared `Bytes` buffers.
+// Compact 32-byte string storage (`SmallStr`) avoiding heap allocations for
+// short strings (≤ 30 bytes inline) and for slices of shared `Bytes` buffers.
 
 package http
 
