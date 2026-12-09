@@ -77,7 +77,7 @@ implement Url {
 
     /// Zero-allocation server-side target parser operating directly on byte
     /// spans inside a validated `rawHead: Bytes` buffer.
-    package func fromTargetBytes(
+    internal func fromTargetBytes(
         rawHead: &Bytes,
         targetStart: uint,
         targetEnd: uint,

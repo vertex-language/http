@@ -10,7 +10,7 @@ import "task"
 
 /// Reads an HTTP body asynchronously according to `mode`, leaving any
 /// trailing bytes (e.g. a pipelined or next keep-alive message) in `buf`.
-package async func readBody<R: Reader>(
+internal async func readBody<R: Reader>(
     reader: &mut R,
     buf: &mut ByteBuffer,
     mode: BodyMode,
@@ -57,7 +57,7 @@ package async func readBody<R: Reader>(
 }
 
 /// Blocking counterpart to `readBody`, driving the exact same sans-I/O codec.
-package func readBodyBlocking<R: BlockingReader>(
+internal func readBodyBlocking<R: BlockingReader>(
     reader: &mut R,
     buf: &mut ByteBuffer,
     mode: BodyMode,

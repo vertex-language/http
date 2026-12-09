@@ -10,7 +10,7 @@ const MONTHS: &static string = "JanFebMarAprMayJunJulAugSepOctNovDec"
 
 /// Formats a Unix timestamp (seconds since 1970-01-01T00:00:00Z) as a full
 /// 37-byte HTTP `date: <IMF-fixdate>\r\n` header line into `out`.
-package func formatHttpDateHeader(unixSecs: int64, out: &mut [uint8; 37]) {
+internal func formatHttpDateHeader(unixSecs: int64, out: &mut [uint8; 37]) {
     let secs = if unixSecs < 0 { 0 } else { unixSecs }
     let days = secs / 86400
     let rem = secs % 86400
@@ -86,19 +86,19 @@ package func formatHttpDateHeader(unixSecs: int64, out: &mut [uint8; 37]) {
 }
 
 /// Lock-free, per-connection 1-second HTTP `Date` header cache.
-package struct DateCache {
+internal struct DateCache {
     cachedSec: int64
     buf: [uint8; 37]
 }
 
 implement DateCache {
-    package func new() -> DateCache {
+    internal func new() -> DateCache {
         DateCache { cachedSec: -1, buf: [0; 37] }
     }
 
     /// Returns the cached 37-byte `date: ...\r\n` header line for the current
     /// second, re-formatting at most once per second with zero allocations.
-    package func headerLine(&mut self) -> &[uint8] {
+    internal func headerLine(&mut self) -> &[uint8] {
         let now = Timestamp.now().asSecs()
         if now != self.cachedSec {
             formatHttpDateHeader(now, &mut self.buf)

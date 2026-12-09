@@ -7,21 +7,21 @@ import { fromUtf8Unchecked } from "str"
 import { Bytes } from "bytes"
 import { Debug, Display, Formatter, Result as FmtResult } from "fmt"
 
-package const SMALL_STR_CAP: uint = 30
+internal const SMALL_STR_CAP: uint = 30
 
 @derive(Clone)
-package enum SmallStr {
+internal enum SmallStr {
     Inline([uint8; 30], uint8)
     Shared(Bytes)
     Owned(string)
 }
 
 implement SmallStr {
-    package func empty() -> SmallStr {
+    internal func empty() -> SmallStr {
         SmallStr.Inline([0; 30], 0)
     }
 
-    package func fromStr(s: &string) -> SmallStr {
+    internal func fromStr(s: &string) -> SmallStr {
         let bytes = s.asBytes()
         let len = bytes.len()
         if len <= SMALL_STR_CAP {
@@ -36,7 +36,7 @@ implement SmallStr {
         SmallStr.Owned(String.from(s))
     }
 
-    package func fromStrLower(s: &string) -> SmallStr {
+    internal func fromStrLower(s: &string) -> SmallStr {
         let bytes = s.asBytes()
         let len = bytes.len()
         if len <= SMALL_STR_CAP {
@@ -56,7 +56,7 @@ implement SmallStr {
     /// Creates a `SmallStr` from a pre-validated UTF-8 byte range inside
     /// `backing`: short slices (≤ 30 bytes) are copied inline with zero
     /// refcount bumps; longer slices share `backing` with zero copies.
-    package func fromValidatedBytes(backing: &Bytes, start: uint, end: uint) -> SmallStr {
+    internal func fromValidatedBytes(backing: &Bytes, start: uint, end: uint) -> SmallStr {
         let len = end - start
         if len <= SMALL_STR_CAP {
             let src = backing.asSlice()
@@ -71,7 +71,7 @@ implement SmallStr {
         SmallStr.Shared(backing.slice(start..end))
     }
 
-    package func asStr(&self) -> &string {
+    internal func asStr(&self) -> &string {
         match self {
             SmallStr.Inline(buf, len) => unsafe { fromUtf8Unchecked(&buf[0..(*len as uint)]) }
             SmallStr.Shared(b) => unsafe { fromUtf8Unchecked(b.asSlice()) }
@@ -79,11 +79,11 @@ implement SmallStr {
         }
     }
 
-    package func asBytes(&self) -> &[uint8] {
+    internal func asBytes(&self) -> &[uint8] {
         self.asStr().asBytes()
     }
 
-    package func len(&self) -> uint {
+    internal func len(&self) -> uint {
         match self {
             SmallStr.Inline(_, len) => *len as uint
             SmallStr.Shared(b) => b.len()
@@ -91,7 +91,7 @@ implement SmallStr {
         }
     }
 
-    package func isEmpty(&self) -> bool {
+    internal func isEmpty(&self) -> bool {
         self.len() == 0
     }
 }

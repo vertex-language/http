@@ -48,13 +48,13 @@ public struct ResponseHead {
 /// Zero-copy parsed server request head (owning its `rawHead: Bytes` inside
 /// `headers` and pre-computing `url`, `bodyMode`, and `keepAlive` in a single
 /// pass).
-package struct ParsedServerRequest {
-    package method: Method
-    package url: Url
-    package version: Version
-    package headers: HeaderMap
-    package bodyMode: BodyMode
-    package keepAlive: bool
+internal struct ParsedServerRequest {
+    internal method: Method
+    internal url: Url
+    internal version: Version
+    internal headers: HeaderMap
+    internal bodyMode: BodyMode
+    internal keepAlive: bool
 }
 
 /// Finds the next `'\n'` (0x0A) at or after `pos` using 64-bit SWAR for short
@@ -90,7 +90,7 @@ func findLfFast(buf: &[uint8], pos: uint) -> Option<uint> {
 }
 
 /// Finds the first index of `\r\n` in `buf` starting at `from`.
-package func findCrlf(buf: &[uint8], from: uint) -> Option<uint> {
+internal func findCrlf(buf: &[uint8], from: uint) -> Option<uint> {
     let len = buf.len()
     if len < from + 2 {
         return None
@@ -110,7 +110,7 @@ package func findCrlf(buf: &[uint8], from: uint) -> Option<uint> {
 
 /// Finds the end of the HTTP header block (`\r\n\r\n`), returning the byte
 /// index right after the terminating `\r\n\r\n`.
-package func findHeaderEnd(buf: &[uint8]) -> Option<uint> {
+internal func findHeaderEnd(buf: &[uint8]) -> Option<uint> {
     let len = buf.len()
     if len < 4 {
         return None
@@ -199,7 +199,7 @@ func parseContentLengthValue(val: &[uint8], parsedLen: &mut Option<uint64>) -> H
 ///
 /// `rawHead` must end immediately after the terminating `\r\n\r\n` and must
 /// not exceed `MAX_HEADER_BYTES`.
-package func parseRequestHeadBytes(rawHead: Bytes) -> HttpResult<ParsedServerRequest> {
+internal func parseRequestHeadBytes(rawHead: Bytes) -> HttpResult<ParsedServerRequest> {
     let buf = rawHead.asSlice()
     let headerEnd = buf.len()
     let Some(lineEnd) = findCrlf(buf, 0) else {
@@ -723,7 +723,7 @@ public func encodeRequest(req: &Request, keepAlive: bool) -> HttpResult<ByteBuff
 /// When `inlineBody` is `false` and the response has a non-empty body that is
 /// not suppressed, the body is omitted from `out` and this function returns
 /// `Ok(true)` so the caller can transmit header + body via `writeVectored`.
-package func encodeResponseInto(
+internal func encodeResponseInto(
     out: &mut ByteBuffer,
     res: &Response,
     keepAlive: bool,

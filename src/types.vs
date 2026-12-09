@@ -9,7 +9,7 @@ import { Debug, Display, Formatter, Result as FmtResult } from "fmt"
 import { copyNonoverlapping } from "ptr"
 
 /// Case-insensitive ASCII equality on byte slices.
-package func eqIgnoreAsciiCaseBytes(ab: &[uint8], bb: &[uint8]) -> bool {
+internal func eqIgnoreAsciiCaseBytes(ab: &[uint8], bb: &[uint8]) -> bool {
     if ab.len() != bb.len() {
         return false
     }
@@ -28,11 +28,11 @@ package func eqIgnoreAsciiCaseBytes(ab: &[uint8], bb: &[uint8]) -> bool {
 }
 
 /// Case-insensitive ASCII equality.
-package func eqIgnoreAsciiCase(a: &string, b: &string) -> bool {
+internal func eqIgnoreAsciiCase(a: &string, b: &string) -> bool {
     eqIgnoreAsciiCaseBytes(a.asBytes(), b.asBytes())
 }
 
-package func toAsciiLower(s: &string) -> string {
+internal func toAsciiLower(s: &string) -> string {
     let bytes = s.asBytes()
     var hasUpper = false
     var i: uint = 0
@@ -58,7 +58,7 @@ package func toAsciiLower(s: &string) -> string {
     out
 }
 
-package func containsIgnoreAsciiCaseBytes(hb: &[uint8], nb: &[uint8]) -> bool {
+internal func containsIgnoreAsciiCaseBytes(hb: &[uint8], nb: &[uint8]) -> bool {
     if nb.len() == 0 { return true }
     if nb.len() > hb.len() { return false }
     var i: uint = 0
@@ -83,7 +83,7 @@ package func containsIgnoreAsciiCaseBytes(hb: &[uint8], nb: &[uint8]) -> bool {
     false
 }
 
-package func containsIgnoreAsciiCase(haystack: &string, needle: &string) -> bool {
+internal func containsIgnoreAsciiCase(haystack: &string, needle: &string) -> bool {
     containsIgnoreAsciiCaseBytes(haystack.asBytes(), needle.asBytes())
 }
 
@@ -117,7 +117,7 @@ const TOKEN_TABLE: [uint8; 256] = [
 ]
 
 /// Checks RFC 9110 token characters (tchar) on a byte slice via O(1) lookup table.
-package func isValidTokenBytes(bytes: &[uint8]) -> bool {
+internal func isValidTokenBytes(bytes: &[uint8]) -> bool {
     let len = bytes.len()
     if len == 0 { return false }
     var i: uint = 0
@@ -131,17 +131,17 @@ package func isValidTokenBytes(bytes: &[uint8]) -> bool {
 }
 
 /// Checks RFC 9110 token characters (tchar).
-package func isValidToken(s: &string) -> bool {
+internal func isValidToken(s: &string) -> bool {
     isValidTokenBytes(s.asBytes())
 }
 
 /// SWAR helper: returns non-zero if any byte in `word` is `0x00`.
-package func swarHasZero(word: uint64) -> uint64 {
+internal func swarHasZero(word: uint64) -> uint64 {
     word.wrappingSub(0x0101010101010101) & !word & 0x8080808080808080
 }
 
 /// Loads 8 unaligned bytes from `ptr` as a little-endian `uint64`.
-package unsafe func loadU64Unaligned(ptr: *const uint8) -> uint64 {
+internal unsafe func loadU64Unaligned(ptr: *const uint8) -> uint64 {
     var word: uint64 = 0
     unsafe { copyNonoverlapping(ptr, &mut word as *mut uint64 as *mut uint8, 8) }
     word
@@ -149,7 +149,7 @@ package unsafe func loadU64Unaligned(ptr: *const uint8) -> uint64 {
 
 /// Checks that a header value contains no CR, LF, or NUL bytes (CRLF injection
 /// guard), processing 8 bytes per iteration with 64-bit SWAR.
-package func isValidHeaderValueBytes(bytes: &[uint8]) -> bool {
+internal func isValidHeaderValueBytes(bytes: &[uint8]) -> bool {
     let len = bytes.len()
     let base = bytes.asPtr()
     var i: uint = 0
@@ -175,7 +175,7 @@ package func isValidHeaderValueBytes(bytes: &[uint8]) -> bool {
 
 /// Single-pass 64-bit SWAR validator checking both UTF-8 validity and absence
 /// of NUL/CR/LF in one 8-byte-per-iteration loop.
-package func validateHeaderValueFast(bytes: &[uint8]) -> bool {
+internal func validateHeaderValueFast(bytes: &[uint8]) -> bool {
     let len = bytes.len()
     let base = bytes.asPtr()
     var i: uint = 0
@@ -210,7 +210,7 @@ package func validateHeaderValueFast(bytes: &[uint8]) -> bool {
 }
 
 /// Checks that a header value contains no CR, LF, or NUL bytes (CRLF injection guard).
-package func isValidHeaderValue(s: &string) -> bool {
+internal func isValidHeaderValue(s: &string) -> bool {
     isValidHeaderValueBytes(s.asBytes())
 }
 
@@ -410,7 +410,7 @@ implement Display for StatusCode {
 /// Fast 1-byte tag for common HTTP header names, enabling O(1) tag equality
 /// and zero-copy canonical name storage.
 @derive(Clone, Copy, PartialEq, Eq, Debug)
-package enum HeaderKind {
+internal enum HeaderKind {
     Host
     Connection
     ContentLength
@@ -430,7 +430,7 @@ package enum HeaderKind {
 }
 
 implement HeaderKind {
-    package func fromBytes(b: &[uint8]) -> HeaderKind {
+    internal func fromBytes(b: &[uint8]) -> HeaderKind {
         let len = b.len()
         if len == 4 {
             if eqIgnoreAsciiCaseBytes(b, "host".asBytes()) { return HeaderKind.Host }
@@ -460,11 +460,11 @@ implement HeaderKind {
         HeaderKind.Other
     }
 
-    package func fromName(s: &string) -> HeaderKind {
+    internal func fromName(s: &string) -> HeaderKind {
         HeaderKind.fromBytes(s.asBytes())
     }
 
-    package func canonicalName(self) -> &static string {
+    internal func canonicalName(self) -> &static string {
         match self {
             HeaderKind.Host => "host"
             HeaderKind.Connection => "connection"
@@ -565,7 +565,7 @@ implement HeaderMap {
         }
     }
 
-    package func withRawHead(rawHead: Bytes) -> HeaderMap {
+    internal func withRawHead(rawHead: Bytes) -> HeaderMap {
         HeaderMap {
             rawHead,
             inlineCount: 0,
@@ -577,7 +577,7 @@ implement HeaderMap {
         }
     }
 
-    package func setRawHead(&mut self, rawHead: Bytes) {
+    internal func setRawHead(&mut self, rawHead: Bytes) {
         self.rawHead = rawHead
     }
 
@@ -662,7 +662,7 @@ implement HeaderMap {
     }
 
     /// Appends a wire-parsed zero-copy header span into `self.rawHead`.
-    package func appendSpan(
+    internal func appendSpan(
         &mut self,
         kind: HeaderKind,
         nameOff: uint32,
@@ -682,12 +682,12 @@ implement HeaderMap {
         })
     }
 
-    package func entryAt(&self, idx: uint) -> (&string, &string) {
+    internal func entryAt(&self, idx: uint) -> (&string, &string) {
         let slot = self.slotAt(idx)
         (self.slotName(slot), self.slotValue(slot))
     }
 
-    package func kindAt(&self, idx: uint) -> HeaderKind {
+    internal func kindAt(&self, idx: uint) -> HeaderKind {
         self.slotAt(idx).kind
     }
 
