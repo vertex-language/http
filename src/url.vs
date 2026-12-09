@@ -23,14 +23,14 @@ implement Url {
         let Some(sep) = raw.find("://") else {
             return Err(Error.fromString(ErrorKind.InvalidUrl, format("missing scheme in URL `{raw}`")))
         }
-        let scheme = SmallStr.fromStrLower(raw.slice(0, sep))
+        let scheme = SmallStr.fromStrLower(&raw[..sep])
         if scheme.asStr() != "http" && scheme.asStr() != "https" {
             return Err(Error.fromString(ErrorKind.UnsupportedScheme, format("unsupported URL scheme `{scheme}`")))
         }
-        let rest = raw.slice(sep + 3, raw.len())
+        let rest = &raw[sep + 3..]
         // Strip fragment (`#...`) if present.
         let noFrag = match rest.find("#") {
-            Some(i) => rest.slice(0, i)
+            Some(i) => &rest[..i]
             None => rest
         }
         // Split authority from path/query.
@@ -42,12 +42,12 @@ implement Url {
             (None, Some(q)) => q
             (None, None) => noFrag.len()
         }
-        let authority = noFrag.slice(0, authEnd)
+        let authority = &noFrag[..authEnd]
         if authority.isEmpty() {
             return Err(Error.fromString(ErrorKind.InvalidUrl, format("empty host in URL `{raw}`")))
         }
         let (host, port) = parseAuthority(authority, raw)?
-        let tail = noFrag.slice(authEnd, noFrag.len())
+        let tail = &noFrag[authEnd..]
         let (path, query) = splitPathQuery(tail)
         Ok(Url { scheme, host, port, path, query })
     }
@@ -226,7 +226,7 @@ implement Url {
             return Url.parse(format("{}://{rest}", self.scheme).asStr())
         }
         let noFrag = match loc.find("#") {
-            Some(i) => loc.slice(0, i)
+            Some(i) => &loc[..i]
             None => loc
         }
         if noFrag.startsWith("/") {
@@ -250,7 +250,7 @@ implement Url {
         }
         // Relative path: resolve against the directory of `self.path`.
         let baseDir = match self.path.asStr().rfind("/") {
-            Some(i) => self.path.asStr().slice(0, i + 1)
+            Some(i) => &self.path.asStr()[..i + 1]
             None => "/"
         }
         let combined = format("{baseDir}{noFrag}")
@@ -301,9 +301,9 @@ func splitPathQuery(tail: &string) -> (SmallStr, Option<SmallStr>) {
     }
     match tail.find("?") {
         Some(i) => {
-            let p = tail.slice(0, i)
+            let p = &tail[..i]
             let path = if p.isEmpty() { SmallStr.fromStr("/") } else { SmallStr.fromStr(p) }
-            let query = SmallStr.fromStr(tail.slice(i + 1, tail.len()))
+            let query = SmallStr.fromStr(&tail[i + 1..])
             (path, Some(query))
         }
         None => (SmallStr.fromStr(tail), None)
@@ -315,8 +315,8 @@ func parseAuthority(auth: &string, raw: &string) -> HttpResult<(SmallStr, Option
         let Some(endBracket) = auth.find("]") else {
             return Err(Error.fromString(ErrorKind.InvalidUrl, format("unclosed IPv6 literal in `{raw}`")))
         }
-        let host = SmallStr.fromStr(auth.slice(1, endBracket))
-        let rest = auth.slice(endBracket + 1, auth.len())
+        let host = SmallStr.fromStr(&auth[1..endBracket])
+        let rest = &auth[endBracket + 1..]
         if rest.isEmpty() {
             return Ok((host, None))
         }
@@ -330,8 +330,8 @@ func parseAuthority(auth: &string, raw: &string) -> HttpResult<(SmallStr, Option
     } else {
         match auth.rfind(":") {
             Some(colon) => {
-                let host = SmallStr.fromStr(auth.slice(0, colon))
-                let portStr = auth.slice(colon + 1, auth.len())
+                let host = SmallStr.fromStr(&auth[..colon])
+                let portStr = &auth[colon + 1..]
                 if host.isEmpty() {
                     return Err(Error.fromString(ErrorKind.InvalidUrl, format("empty host in `{raw}`")))
                 }

@@ -399,11 +399,11 @@ func parseHeaders(buf: &[uint8], start: uint, end: uint) -> HttpResult<HeaderMap
         let Some(colon) = line.find(":") else {
             return Err(Error.fromString(ErrorKind.InvalidHeader, format("missing `:` in header `{line}`")))
         }
-        let name = line.slice(0, colon)
+        let name = &line[..colon]
         if !isValidToken(name) {
             return Err(Error.fromString(ErrorKind.InvalidHeader, format("invalid header name `{name}`")))
         }
-        let value = line.slice(colon + 1, line.len()).trim()
+        let value = (&line[colon + 1..]).trim()
         if !isValidHeaderValue(value) {
             return Err(Error.new(ErrorKind.InvalidHeader, "invalid characters in header value"))
         }
@@ -498,13 +498,13 @@ public func parseRequestHead(buf: &[uint8]) -> HttpResult<Option<(RequestHead, u
     let Some(sp1) = reqLine.find(" ") else {
         return Err(Error.fromString(ErrorKind.InvalidHttp, format("invalid request line `{reqLine}`")))
     }
-    let methodStr = reqLine.slice(0, sp1)
-    let afterMethod = reqLine.slice(sp1 + 1, reqLine.len())
+    let methodStr = &reqLine[..sp1]
+    let afterMethod = &reqLine[sp1 + 1..]
     let Some(sp2) = afterMethod.find(" ") else {
         return Err(Error.fromString(ErrorKind.InvalidHttp, format("invalid request line `{reqLine}`")))
     }
-    let target = afterMethod.slice(0, sp2)
-    let versionStr = afterMethod.slice(sp2 + 1, afterMethod.len())
+    let target = &afterMethod[..sp2]
+    let versionStr = &afterMethod[sp2 + 1..]
     if target.isEmpty() || versionStr.contains(" ") {
         return Err(Error.fromString(ErrorKind.InvalidHttp, format("invalid request line `{reqLine}`")))
     }
@@ -549,10 +549,10 @@ public func parseResponseHead(buf: &[uint8], requestWasHead: bool) -> HttpResult
     let Some(sp1) = statusLine.find(" ") else {
         return Err(Error.fromString(ErrorKind.InvalidHttp, format("invalid status line `{statusLine}`")))
     }
-    let versionStr = statusLine.slice(0, sp1)
-    let rest = statusLine.slice(sp1 + 1, statusLine.len())
+    let versionStr = &statusLine[..sp1]
+    let rest = &statusLine[sp1 + 1..]
     let codeStr = match rest.find(" ") {
-        Some(sp2) => rest.slice(0, sp2)
+        Some(sp2) => &rest[..sp2]
         None => rest
     }
     if codeStr.len() != 3 {
@@ -861,7 +861,7 @@ implement ChunkDecoder {
                         Err(_) => return Err(Error.new(ErrorKind.InvalidHttp, "chunk size line is not valid UTF-8"))
                     }
                     let hexPart = match line.find(";") {
-                        Some(semi) => line.slice(0, semi).trim()
+                        Some(semi) => (&line[..semi]).trim()
                         None => line.trim()
                     }
                     let size = match uint64.fromStrRadix(hexPart, 16) {
