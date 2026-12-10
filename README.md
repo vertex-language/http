@@ -24,12 +24,33 @@ Or pin a specific tag:
 vertex add http --git https://github.com/vertex-language/http --tag v0.1.0
 ```
 
-In `vs.mod`:
+Either writes this line to your `vs.mod`:
 
-```toml
-[dependencies]
-http = { git = "https://github.com/vertex-language/http" }
 ```
+require http git https://github.com/vertex-language/http
+```
+
+---
+
+## Run the examples
+
+The programs in [`examples/`](examples) build against this checkout. From the repo root:
+
+```bash
+vertex run ./examples/roundtrip    # a server and its client in one program
+vertex run ./examples/codec        # the sans-I/O codec, no sockets
+vertex run ./examples/server       # serves on 127.0.0.1:8080 until Ctrl-C
+vertex run ./examples/client -- http://127.0.0.1:8080/health
+```
+
+| Example | Shows |
+| --- | --- |
+| `server` | routes, methods, query strings, headers, echo and redirects |
+| `client` | the blocking client: status, headers and body of any URL |
+| `roundtrip` | a server on a free port, async, concurrent and blocking requests to it, then shutdown |
+| `codec` | parsing a request head and chunked encoding and decoding from bytes |
+
+`vertex build` builds the library and every example into `target/debug/`.
 
 ---
 
@@ -109,7 +130,7 @@ import "channel"
 import "task"
 
 async func handler(_req: Request) -> Response {
-    Response.fromText("running")
+    Response.fromText("running".toString())
 }
 
 async func main() -> Result<(), http.Error> {
