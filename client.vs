@@ -379,10 +379,7 @@ implement Client {
     async func sendOnceAsync(&self, addr: &string, secure: bool, req: &Request) -> HttpResult<Response> {
         let stream = TcpStream.connect(addr).await?
         if secure {
-            // Boxed: an inline handshake future here makes vsc miscompile
-            // callers that join several requests (vsc bug, see
-            // tests/http_tests.vs `threadPerCoreRunLocalAndReusePort`).
-            var secureStream = Box.pin(self.tlsConfig().connect(req.url.host(), stream)).await?
+            var secureStream = self.tlsConfig().connect(req.url.host(), stream).await?
             sendOver(&mut secureStream, req, self.maxBodyBytes).await
         } else {
             var plain = stream
