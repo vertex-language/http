@@ -5,7 +5,7 @@ import {
     Client, Request, Response, Method, StatusCode, HeaderMap, Url, Version,
     ErrorKind, BodyMode, ChunkDecoder, DEFAULT_MAX_BODY_BYTES,
     parseRequestHead, parseResponseHead, encodeChunked,
-    serveConnection, serveWithShutdown, sendOverWithBuffer,
+    serveConnection, serveWithShutdown, sendOverWithBuffer, serveTlsListener,
 } from "http"
 import { Bytes, ByteBuffer } from "bytes"
 import { Reader, Writer } from "io"
@@ -16,6 +16,9 @@ import "future"
 import "task"
 import "thread"
 import "channel"
+import tls from "tls"
+import testing from "tls/testing"
+import x509 from "crypto/x509"
 
 // --- 1. Sans-I/O unit tests ---
 
@@ -425,4 +428,48 @@ async func threadPerCoreRunLocalAndReusePort() {
 
     stopTx.send(()).await.unwrap()
     worker.join().unwrap()
+}
+
+async func tlsHandler(req: Request) -> Response {
+    let alpn = match req.tls() {
+        Some(info) => match info.alpn() {
+            Some(p) => p.toString()
+            None => "none".toString()
+        }
+        None => "plain".toString()
+    }
+    Response.fromText(format("secure {} alpn={alpn}", req.path()))
+}
+
+@test
+async func httpsServeTlsAndClient() {
+    let ca = testing.Authority.new()
+    let listener = TcpListener.bind("127.0.0.1:0").await.unwrap()
+    let port = listener.localAddress().unwrap().port()
+    let config = tls.ServerConfig.new(ca.issue(&["localhost", "127.0.0.1"]))
+    task.spawn(async {
+        let _ = serveTlsListener(listener, config, tlsHandler).await
+    })
+
+    let client = Client.new().withTimeout(Duration.fromSecs(5)).withTls(tls.ClientConfig.new().withRoots(ca.roots()))
+    let res = client.get(format("https://localhost:{port}/hi").asStr()).await.unwrap()
+    assertEq(res.status(), StatusCode.OK)
+    assertEq(res.text().unwrap().asStr(), "secure /hi alpn=http/1.1")
+
+    let byIp = client.get(format("https://127.0.0.1:{port}/ip").asStr()).await.unwrap()
+    assertEq(byIp.text().unwrap().asStr(), "secure /ip alpn=http/1.1")
+
+    // The OS's roots don't know the test CA.
+    let err = Client.new().get(format("https://localhost:{port}/").asStr()).await.unwrapErr()
+    assertEq(err.kind(), ErrorKind.Tls)
+    assertEq(err.tlsError().unwrap().certificateError().unwrap().kind(), x509.ErrorKind.UnknownIssuer)
+
+    // Blocking client.
+    let url = format("https://localhost:{port}/blocking")
+    let roots = ca.roots()
+    let text = task.spawnBlocking(func() -> string {
+        let c = Client.new().withTls(tls.ClientConfig.new().withRoots(roots))
+        c.getBlocking(url.asStr()).unwrap().text().unwrap()
+    }).await
+    assertEq(text.asStr(), "secure /blocking alpn=http/1.1")
 }

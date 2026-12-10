@@ -4,6 +4,8 @@ package http
 
 import { fromUtf8 } from "str"
 import { Bytes } from "bytes"
+import { Arc } from "sync"
+import tls from "tls"
 
 /// An HTTP request.
 @derive(Clone, Debug)
@@ -13,6 +15,7 @@ public struct Request {
     version: Version
     headers: HeaderMap
     body: Bytes
+    tlsInfo: Option<Arc<tls.ConnectionInfo>>
 }
 
 implement Request {
@@ -23,6 +26,7 @@ implement Request {
             version: Version.Http11,
             headers: HeaderMap.new(),
             body: Bytes.new(),
+            tlsInfo: None,
         }
     }
 
@@ -78,6 +82,15 @@ implement Request {
     public func headersMut(&mut self) -> &mut HeaderMap { &mut self.headers }
     public func header(&self, name: &string) -> Option<&string> { self.headers.get(name) }
     public func body(&self) -> &Bytes { &self.body }
+
+    /// On a server, what the TLS handshake agreed (version, ALPN, the
+    /// client's certificates for mutual TLS), or `None` for plain HTTP.
+    public func tls(&self) -> Option<&tls.ConnectionInfo> {
+        match &self.tlsInfo {
+            Some(info) => Some(&**info)
+            None => None
+        }
+    }
     public func intoBody(self) -> Bytes { self.body }
 
     public func text(&self) -> HttpResult<string> {

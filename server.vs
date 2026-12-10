@@ -10,6 +10,8 @@ import { Either } from "future"
 import "channel"
 import "task"
 import "thread"
+import { Arc } from "sync"
+import tls from "tls"
 
 /// Bodies larger than this threshold are written via `writeVectored` (`writev`)
 /// when the write buffer has no queued pipelined responses, avoiding a body copy.
@@ -63,8 +65,16 @@ async func flushWriteBuf<S: Writer>(stream: &mut S, writeBuf: &mut ByteBuffer) -
 /// single write, uses `writeVectored` for larger bodies, and emits a cached
 /// RFC 9110 `Date` header.
 public async func serveConnection<S: Reader + Writer, F: Fn(Request) -> Fut, Fut: Future<Output = Response>>(
+    stream: S,
+    handler: &F,
+) -> HttpResult<()> {
+    serveConnectionWith(stream, handler, None).await
+}
+
+async func serveConnectionWith<S: Reader + Writer, F: Fn(Request) -> Fut, Fut: Future<Output = Response>>(
     var stream: S,
     handler: &F,
+    tlsInfo: Option<Arc<tls.ConnectionInfo>>,
 ) -> HttpResult<()> {
     var buf = ByteBuffer.withCapacity(8192)
     var writeBuf = ByteBuffer.withCapacity(4096)
@@ -143,6 +153,7 @@ public async func serveConnection<S: Reader + Writer, F: Fn(Request) -> Fut, Fut
             version: reqVersion,
             headers: parsed.headers,
             body,
+            tlsInfo: tlsInfo.clone(),
         }
 
         let res = handler(req).await
@@ -381,5 +392,53 @@ public async func serve<
     match errRx.recv().await {
         Ok(e) => Err(e)
         Err(_) => Ok(())
+    }
+}
+
+/// Binds on `addr` and serves HTTPS with `config`: each connection's TLS
+/// handshake runs in its own task, bounded by the config's handshake
+/// timeout. ALPN is set to what `http` speaks (`http/1.1`).
+///
+/// ```vertex
+/// let config = tls.ServerConfig.new(tls.Identity.fromPemFiles("fullchain.pem", "privkey.pem")?)
+/// http.serveTls("0.0.0.0:443", config, handler).await?
+/// ```
+public async func serveTls<
+    A: ToSocketAddresses,
+    F: Fn(Request) -> Fut + Send + Sync + static,
+    Fut: Future<Output = Response> + Send,
+>(
+    addr: A,
+    config: tls.ServerConfig,
+    handler: F,
+) -> HttpResult<()> {
+    let listener = TcpListener.bind(addr).await?
+    serveTlsListener(listener, config, handler).await
+}
+
+/// `serveTls` on a listener you made, such as one bound to port 0 or a
+/// Unix socket.
+public async func serveTlsListener<
+    L: Listener,
+    F: Fn(Request) -> Fut + Send + Sync + static,
+    Fut: Future<Output = Response> + Send,
+>(
+    listener: L,
+    config: tls.ServerConfig,
+    handler: F,
+) -> HttpResult<()> {
+    let config = config.withAlpn(&["http/1.1"])
+    let shared = Arc.new(handler)
+    loop {
+        let (stream, _) = listener.accept().await?
+        let h = shared.clone()
+        let c = config.clone()
+        task.spawn(async {
+            // A failed handshake only ends that connection.
+            if let Ok(secure) = c.accept(stream).await {
+                let info = Arc.new(secure.info().clone())
+                let _ = serveConnectionWith(secure, &*h, Some(info)).await
+            }
+        })
     }
 }

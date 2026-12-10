@@ -5,6 +5,7 @@ Official HTTP/1.1 client and server package for [Vertex](https://github.com/vert
 - **Shared-nothing thread-per-core server by default** (`http.serve`), using isolated per-core reactors (`kqueue` on macOS, `io_uring` with automatic `epoll` fallback + `SO_REUSEPORT` on Linux) and unsynchronized per-core task queues.
 - **Zero heap allocations per keep-alive request** — `Bytes`-backed zero-copy request heads, 8-slot inline `HeaderMap` with 1-byte `HeaderKind` tags, `SmallStr` inline URL/header storage, reusable connection buffers, and a 1-second cached RFC 9110 `Date` header.
 - **SIMD / SWAR wire codec** — 256-byte RFC 9110 `TOKEN_TABLE`, 64-bit SWAR header validation and short-line `\n` scanning with libc `memchr` fallback, HTTP/1.1 pipelining write coalescing, and `writeVectored` (`writev`) for bodies > 4 KiB.
+- **HTTPS on both ends** — `http.serveTls(addr, tls.ServerConfig, handler)` serves TLS 1.3 from the [`tls`](https://github.com/vertex-language/tls) package; the client fetches `https://` URLs with the OS's trusted roots, or your own settings with `Client.withTls`.
 - **Async and blocking clients** — persistent keep-alive helpers, configurable timeouts, automatic RFC 9110 redirect handling (`301`/`302`/`303`/`307`/`308` with cross-origin `Authorization` stripping), and blocking functions that need no async runtime.
 - **RFC 9112 safety checks** — rejects `Transfer-Encoding` + `Content-Length` smuggling, conflicting duplicate `Content-Length` headers, missing HTTP/1.1 `Host` headers, invalid tokens, and CR/LF/NUL header injection.
 
@@ -41,6 +42,8 @@ vertex run ./examples/roundtrip    # a server and its client in one program
 vertex run ./examples/codec        # the sans-I/O codec, no sockets
 vertex run ./examples/server       # serves on 127.0.0.1:8080 until Ctrl-C
 vertex run ./examples/client -- http://127.0.0.1:8080/health
+vertex run ./examples/client -- https://www.google.com/
+vertex run ./examples/https        # an HTTPS server and client in one program
 ```
 
 | Example | Shows |
@@ -49,6 +52,7 @@ vertex run ./examples/client -- http://127.0.0.1:8080/health
 | `client` | the blocking client: status, headers and body of any URL |
 | `roundtrip` | a server on a free port, async, concurrent and blocking requests to it, then shutdown |
 | `codec` | parsing a request head and chunked encoding and decoding from bytes |
+| `https` | `serveTlsListener` with a test certificate, `Client.withTls`, `req.tls()`, and a public `https://` fetch |
 
 `vertex build` builds the library and every example into `target/debug/`.
 
@@ -211,6 +215,45 @@ func main() -> Result<(), http.Error> {
 }
 ```
 
+### HTTPS
+
+Serving takes a `tls.ServerConfig`; everything else about the server stays
+the same. The client needs nothing for public sites, and `withTls` for your
+own roots or a client certificate.
+
+```vertex
+import "http"
+import tls from "tls"
+
+async func hello(req: http.Request) -> http.Response {
+    let version = match req.tls() {
+        Some(info) => format("{:?}", info.version())
+        None => "plain".toString()
+    }
+    http.Response.fromText(format("hello over {version}"))
+}
+
+async func main() -> Result<(), http.Error> {
+    let identity = tls.Identity.fromPemFiles("fullchain.pem", "privkey.pem")?
+    http.serveTls("0.0.0.0:443", tls.ServerConfig.new(identity), hello).await
+}
+```
+
+```vertex
+let page = http.get("https://example.com/").await?
+
+let client = http.Client.new().withTls(tls.ClientConfig.new().withRoots(myRoots))
+match client.get("https://internal.test/").await {
+    Ok(res) => println("{}", res.status())
+    Err(e) if e.kind() == http.ErrorKind.Tls => println("TLS failed: {e}")
+    Err(e) => println("{e}")
+}
+```
+
+`http` sets ALPN to `http/1.1` on both sides. Each server connection's
+handshake runs in its own task, bounded by the config's handshake timeout
+(10 seconds by default).
+
 ### In-Memory Testing with `io.duplex` (Zero Sockets)
 
 Because `serveConnection` and `sendOverWithBuffer` are generic over `io.Reader + io.Writer`, you can unit-test handlers over an in-memory `io.duplex` stream without opening a TCP port:
@@ -301,6 +344,8 @@ Measured on Apple Silicon macOS (4 P-cores + 4 E-cores, loopback) comparing `ver
 | `http.serveWorkStealing(addr, handler)` | Runs on `std/task`'s shared work-stealing executor (opt-out for handlers with uneven CPU spikes). |
 | `http.serveListener(listener, handler)` | Accepts and serves on any `net.Listener` (`TcpListener`, TLS, Unix sockets). |
 | `http.serveWithShutdown(listener, handler, shutdown)` | Like `serveListener`, returning `Ok(())` cleanly as soon as `shutdown` completes. |
+| `http.serveTls(addr, config, handler)` | Serves HTTPS with a `tls.ServerConfig`: one task per connection, each running its TLS handshake and then HTTP/1.1. |
+| `http.serveTlsListener(listener, config, handler)` | `serveTls` on a listener you made. |
 | `http.serveConnection(stream, &handler)` | Serves HTTP/1.1 keep-alive and pipelined requests on any `io.Reader + io.Writer` (including `io.DuplexStream`). |
 
 ### Client Functions & `Client`
@@ -309,7 +354,7 @@ Measured on Apple Silicon macOS (4 P-cores + 4 E-cores, loopback) comparing `ver
 | --- | --- |
 | `http.get(url)` | Async `GET` helper using default `Client`. |
 | `http.getBlocking(url)` | Blocking `GET` helper (no async runtime needed). |
-| `http.Client` | `Client.new()`, `.withMaxRedirects(n)`, `.withTimeout(dur)`, `.withMaxBodyBytes(n)`, `.send(req).await`, `.get(url).await`, `.post(url, body).await`, `.sendBlocking(req)`, `.getBlocking(url)`. |
+| `http.Client` | `Client.new()`, `.withMaxRedirects(n)`, `.withTimeout(dur)`, `.withMaxBodyBytes(n)`, `.withTls(tls.ClientConfig)`, `.send(req).await`, `.get(url).await`, `.post(url, body).await`, `.sendBlocking(req)`, `.getBlocking(url)`. |
 | `http.sendOver(stream, &req, maxBodyBytes)` | Sends one request (`Connection: close`) over any async `Reader + Writer`. |
 | `http.sendOverWithBuffer(stream, &mut readBuf, &req, keepAlive, maxBodyBytes)` | Sends one request over a reusable keep-alive connection, returning `(Response, keepAlive)`. |
 
@@ -317,7 +362,7 @@ Measured on Apple Silicon macOS (4 P-cores + 4 E-cores, loopback) comparing `ver
 
 | Type | Builders & Accessors |
 | --- | --- |
-| `Request` | Constructors: `Request.new(method, url)`, `Request.get(url)`, `Request.head(url)`, `Request.post(url)`, `Request.put(url)`, `Request.delete(url)`.<br>Modifiers: `.withHeader(name, value)`, `.withAppendedHeader(name, value)`, `.withBody(bytes)`, `.withTextBody(text)`.<br>Accessors: `.method()`, `.url()`, `.version()`, `.path()`, `.query()`, `.headers()`, `.headersMut()`, `.header(name)`, `.body()`, `.intoBody()`, `.text()`. |
+| `Request` | Constructors: `Request.new(method, url)`, `Request.get(url)`, `Request.head(url)`, `Request.post(url)`, `Request.put(url)`, `Request.delete(url)`.<br>Modifiers: `.withHeader(name, value)`, `.withAppendedHeader(name, value)`, `.withBody(bytes)`, `.withTextBody(text)`.<br>Accessors: `.method()`, `.url()`, `.version()`, `.path()`, `.query()`, `.headers()`, `.headersMut()`, `.header(name)`, `.body()`, `.intoBody()`, `.text()`, `.tls()` (on a server, the TLS `ConnectionInfo`, or `None` for plain HTTP). |
 | `Response` | Constructors: `Response.new(status)`, `Response.ok()`, `Response.fromText(body)`, `Response.fromBytes(body)`, `Response.notFound()`, `Response.badRequest(msg)`, `Response.redirect(location)`.<br>Modifiers: `.withStatus(status)`, `.withHeader(name, value)`, `.withAppendedHeader(name, value)`, `.withBody(bytes)`, `.withTextBody(text)`.<br>Accessors: `.status()`, `.version()`, `.headers()`, `.headersMut()`, `.header(name)`, `.body()`, `.intoBody()`, `.text()`. |
 
 ### Core Types
@@ -349,8 +394,8 @@ Measured on Apple Silicon macOS (4 P-cores + 4 E-cores, loopback) comparing `ver
 ### Errors
 
 - `HttpResult<T>` = `Result<T, Error>`
-- `Error`: `.new(kind, msg)`, `.fromString(kind, msg)`, `.fromIo(ioErr)`, `.kind()`, `.message()`, `.ioError()` (implements `Display`, `Debug`, `core.error.Error`, and `From<io.Error>`).
-- `ErrorKind`: `Io`, `InvalidUrl`, `UnsupportedScheme`, `InvalidMethod`, `InvalidStatus`, `InvalidHeader`, `InvalidHttp`, `InvalidUtf8`, `TooManyRedirects`, `ConnectionClosed`, `BodyTooLarge`, `TimedOut`.
+- `Error`: `.new(kind, msg)`, `.fromString(kind, msg)`, `.fromIo(ioErr)`, `.fromTls(tlsErr)`, `.kind()`, `.message()`, `.ioError()`, `.tlsError()` (implements `Display`, `Debug`, `core.error.Error`, `From<io.Error>` and `From<tls.Error>`).
+- `ErrorKind`: `Io`, `InvalidUrl`, `UnsupportedScheme`, `InvalidMethod`, `InvalidStatus`, `InvalidHeader`, `InvalidHttp`, `InvalidUtf8`, `TooManyRedirects`, `ConnectionClosed`, `BodyTooLarge`, `TimedOut`, `Tls`.
 
 ---
 

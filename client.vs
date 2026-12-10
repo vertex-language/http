@@ -7,6 +7,8 @@ import { Bytes, ByteBuffer } from "bytes"
 import { TcpStream } from "net"
 import { Duration } from "time"
 import "task"
+import tls from "tls"
+import { Debug, Formatter, Result as FmtResult } from "fmt"
 
 /// Reads an HTTP body asynchronously according to `mode`, leaving any
 /// trailing bytes (e.g. a pipelined or next keep-alive message) in `buf`.
@@ -225,15 +227,17 @@ func nextRedirect(req: &Request, res: &Response) -> HttpResult<Option<Request>> 
         version: req.version,
         headers: nextHeaders,
         body: nextBody,
+        tlsInfo: None,
     }))
 }
 
 /// Configurable HTTP/1.1 client supporting both async and blocking requests.
-@derive(Clone, Debug)
+@derive(Clone)
 public struct Client {
     maxRedirects: uint
     timeout: Option<Duration>
     maxBodyBytes: uint64
+    tls: Option<tls.ClientConfig>
 }
 
 implement Client {
@@ -242,6 +246,7 @@ implement Client {
             maxRedirects: 10,
             timeout: None,
             maxBodyBytes: DEFAULT_MAX_BODY_BYTES,
+            tls: None,
         }
     }
 
@@ -260,25 +265,42 @@ implement Client {
         self
     }
 
+    /// Uses `config` for `https://` URLs (roots, client certificate, key
+    /// log). Without it, `https://` trusts the OS's roots. ALPN is set to
+    /// what `http` speaks.
+    public func withTls(var self, config: tls.ClientConfig) -> Client {
+        self.tls = Some(config)
+        self
+    }
+
+    func tlsConfig(&self) -> tls.ClientConfig {
+        let base = match &self.tls {
+            Some(c) => c.clone()
+            None => tls.ClientConfig.new()
+        }
+        base.withAlpn(&["http/1.1"])
+    }
+
     /// Sends `req` asynchronously, following redirects up to `maxRedirects`.
     public async func send(&self, var req: Request) -> HttpResult<Response> {
         var hops: uint = 0
         loop {
-            if req.url.scheme() != "http" {
+            let secure = req.url.scheme() == "https"
+            if !secure && req.url.scheme() != "http" {
                 return Err(Error.fromString(
                     ErrorKind.UnsupportedScheme,
-                    format("scheme `{}` requires TLS (not yet available in http v0.1)", req.url.scheme()),
+                    format("unsupported URL scheme `{}`", req.url.scheme()),
                 ))
             }
             let addr = req.url.socketAddress()
             let res = match self.timeout {
                 Some(dur) => {
-                    match task.timeout(dur, sendOnceAsync(addr.asStr(), &req, self.maxBodyBytes)).await {
+                    match task.timeout(dur, self.sendOnceAsync(addr.asStr(), secure, &req)).await {
                         Ok(r) => r?
                         Err(_) => return Err(Error.new(ErrorKind.TimedOut, "HTTP request timed out"))
                     }
                 }
-                None => sendOnceAsync(addr.asStr(), &req, self.maxBodyBytes).await?
+                None => self.sendOnceAsync(addr.asStr(), secure, &req).await?
             }
             match nextRedirect(&req, &res)? {
                 Some(next) => {
@@ -305,10 +327,11 @@ implement Client {
     public func sendBlocking(&self, var req: Request) -> HttpResult<Response> {
         var hops: uint = 0
         loop {
-            if req.url.scheme() != "http" {
+            let secure = req.url.scheme() == "https"
+            if !secure && req.url.scheme() != "http" {
                 return Err(Error.fromString(
                     ErrorKind.UnsupportedScheme,
-                    format("scheme `{}` requires TLS (not yet available in http v0.1)", req.url.scheme()),
+                    format("unsupported URL scheme `{}`", req.url.scheme()),
                 ))
             }
             let addr = req.url.socketAddress()
@@ -317,7 +340,12 @@ implement Client {
                 stream.setReadTimeout(Some(dur))?
                 stream.setWriteTimeout(Some(dur))?
             }
-            let res = sendOverBlocking(&mut stream, &req, self.maxBodyBytes)?
+            let res = if secure {
+                var secureStream = self.tlsConfig().connectBlocking(req.url.host(), stream)?
+                sendOverBlocking(&mut secureStream, &req, self.maxBodyBytes)?
+            } else {
+                sendOverBlocking(&mut stream, &req, self.maxBodyBytes)?
+            }
             match nextRedirect(&req, &res)? {
                 Some(next) => {
                     if hops >= self.maxRedirects {
@@ -336,7 +364,29 @@ implement Client {
     }
 }
 
-async func sendOnceAsync(addr: &string, req: &Request, maxBodyBytes: uint64) -> HttpResult<Response> {
-    var stream = TcpStream.connect(addr).await?
-    sendOver(&mut stream, req, maxBodyBytes).await
+implement Debug for Client {
+    func fmt(&self, f: &mut Formatter) -> FmtResult {
+        f.debugStruct("Client")
+            .field("maxRedirects", &self.maxRedirects)
+            .field("timeout", &self.timeout)
+            .field("maxBodyBytes", &self.maxBodyBytes)
+            .field("customTls", &self.tls.isSome())
+            .finish()
+    }
+}
+
+implement Client {
+    async func sendOnceAsync(&self, addr: &string, secure: bool, req: &Request) -> HttpResult<Response> {
+        let stream = TcpStream.connect(addr).await?
+        if secure {
+            // Boxed: an inline handshake future here makes vsc miscompile
+            // callers that join several requests (vsc bug, see
+            // tests/http_tests.vs `threadPerCoreRunLocalAndReusePort`).
+            var secureStream = Box.pin(self.tlsConfig().connect(req.url.host(), stream)).await?
+            sendOver(&mut secureStream, req, self.maxBodyBytes).await
+        } else {
+            var plain = stream
+            sendOver(&mut plain, req, self.maxBodyBytes).await
+        }
+    }
 }
