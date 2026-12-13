@@ -13,6 +13,16 @@ Official HTTP/1.1 client and server package for [Vertex](https://github.com/vert
 
 ## Installation
 
+Install Vertex, if you haven't yet:
+
+```bash
+curl -fsSL https://vertex-language.github.io/install.sh | sh
+```
+
+On Windows, run `irm https://vertex-language.github.io/install.ps1 | iex` in PowerShell.
+
+Then add `http` to your module:
+
 Add `http` to your Vertex project:
 
 ```bash
