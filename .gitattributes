@@ -1,0 +1,4 @@
+# GitHub detects .vs as GLSL and vs.mod as AMPL. Leave them out of the
+# language stats until GitHub knows Vertex.
+*.vs linguist-detectable=false
+vs.mod linguist-detectable=false
