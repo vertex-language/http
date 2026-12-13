@@ -6,6 +6,7 @@ import {
     ErrorKind, BodyMode, ChunkDecoder, DEFAULT_MAX_BODY_BYTES,
     parseRequestHead, parseResponseHead, encodeChunked,
     serveConnection, serveWithShutdown, sendOverWithBuffer, serveTlsListener,
+    Upgraded, upgradeOver,
 } from "http"
 import { Bytes, ByteBuffer } from "bytes"
 import { Reader, Writer } from "io"
@@ -17,6 +18,7 @@ import "task"
 import "thread"
 import "channel"
 import tls from "tls"
+import { Url as WebUrl } from "url"
 import testing from "tls/testing"
 import x509 from "crypto/x509"
 
@@ -50,6 +52,26 @@ func urlParsingAndRedirectResolution() {
     let r3 = u.resolve("http://other.test/ok").unwrap()
     assertEq(format("{r3}").asStr(), "http://other.test/ok")
     assertEq(Url.parse("ftp://bad").unwrapErr().kind(), ErrorKind.UnsupportedScheme)
+
+    // Parsed by the `url` package, as browsers parse them.
+    let r4 = u.resolve("../../root.txt").unwrap()
+    assertEq(format("{r4}").asStr(), "http://example.com:8080/root.txt")
+    let r5 = u.resolve("//cdn.test/a b?q=é").unwrap()
+    assertEq(format("{r5}").asStr(), "http://cdn.test/a%20b?q=%C3%A9")
+    let enc = Url.parse("HTTPS://Example.COM:443/./a/../b c").unwrap()
+    assertEq(format("{enc}").asStr(), "https://example.com/b%20c")
+    assertEq(enc.port(), None)
+    assertEq(enc.effectivePort(), 443)
+    assertEq(Url.parse("http://user:pw@example.com/").unwrapErr().kind(), ErrorKind.InvalidUrl)
+    assertEq(Url.parse("http://exa mple.com/").unwrapErr().kind(), ErrorKind.InvalidUrl)
+    assertEq(Url.parse("/relative").unwrapErr().kind(), ErrorKind.InvalidUrl)
+
+    // `url.Url` in and out.
+    let web = WebUrl.parse("https://api.test/v1/").unwrap().joinPath("search").unwrap().withQueryParam("q", "a&b")
+    let req = Request.get(&web).unwrap()
+    assertEq(req.url().requestTarget().asStr(), "/v1/search?q=a%26b")
+    assertEq(req.url().toUrl().unwrap(), web)
+    assert(Request.get(String.from("http://h/")).isOk())
 }
 
 @test
@@ -472,4 +494,121 @@ async func httpsServeTlsAndClient() {
         c.getBlocking(url.asStr()).unwrap().text().unwrap()
     }).await
     assertEq(text.asStr(), "secure /blocking alpn=http/1.1")
+}
+
+// --- 5. Protocol upgrades (101 Switching Protocols) ---
+
+/// Upper-cases everything it reads until the peer closes: a stand-in
+/// protocol for the upgrade tests.
+async func shout(var io: Upgraded) {
+    var buf: [uint8; 256] = [0; 256]
+    loop {
+        let n = match io.read(&mut buf).await {
+            Ok(0) => break
+            Ok(n) => n
+            Err(_) => break
+        }
+        var i: uint = 0
+        while i < n {
+            if buf[i] >= 97 && buf[i] <= 122 { buf[i] -= 32 }
+            i += 1
+        }
+        if io.writeAll(&buf[..n]).await.isErr() { break }
+        let _ = io.flush().await
+    }
+}
+
+async func upgradeRouter(req: Request) -> Response {
+    if req.path() == "/shout" && req.header("upgrade") == Some("shout") {
+        return Response.switchingProtocols("shout").withUpgrade(shout)
+    }
+    if req.path() == "/not-101" {
+        // A hook on anything but a 101 is dropped.
+        return Response.ok().withTextBody("plain").withUpgrade(shout)
+    }
+    Response.new(StatusCode.UPGRADE_REQUIRED).withTextBody("upgrade required")
+}
+
+@test
+async func upgradeOverDuplexKeepsReadAhead() {
+    // A raw client sends the upgrade request and protocol bytes in one write:
+    // the hook must see the bytes that arrived with the head.
+    var (client, server) = io.duplex(4096)
+    let srv = task.spawn(async {
+        let _ = serveConnection(server, &upgradeRouter).await
+    })
+    client.writeAll("GET /shout HTTP/1.1\r\nHost: d\r\nConnection: upgrade\r\nUpgrade: shout\r\n\r\nearly".asBytes()).await.unwrap()
+    var buf = ByteBuffer.new()
+    let head = loop {
+        if let Some((h, used)) = parseResponseHead(buf.asSlice(), false).unwrap() {
+            buf.advance(used)
+            break h
+        }
+        assert(client.readBuf(&mut buf).await.unwrap() > 0)
+    }
+    assertEq(head.status, StatusCode.SWITCHING_PROTOCOLS)
+    assertEq(head.headers.get("upgrade"), Some("shout"))
+    assertEq(head.headers.get("content-length"), None)
+    while buf.len() < 5 {
+        assert(client.readBuf(&mut buf).await.unwrap() > 0)
+    }
+    assertEq(buf.asSlice(), "EARLY".asBytes())
+    client.close().await.unwrap()
+    srv.await
+
+    // upgradeOver: the client side, then a refused upgrade.
+    let (c2, s2) = io.duplex(4096)
+    let srv2 = task.spawn(async {
+        let _ = serveConnection(s2, &upgradeRouter).await
+    })
+    let req = Request.get("http://d/shout").unwrap().withHeader("upgrade", "shout")
+    let (res, upgraded) = upgradeOver(c2, &req, DEFAULT_MAX_BODY_BYTES).await.unwrap()
+    assertEq(res.status(), StatusCode.SWITCHING_PROTOCOLS)
+    var io2 = upgraded.unwrap()
+    io2.writeAll("abc".asBytes()).await.unwrap()
+    var out: [uint8; 3] = [0; 3]
+    io2.readExact(&mut out).await.unwrap()
+    assertEq(&out[..], "ABC".asBytes())
+    io2.close().await.unwrap()
+    srv2.await
+
+    let (c3, s3) = io.duplex(4096)
+    let srv3 = task.spawn(async {
+        let _ = serveConnection(s3, &upgradeRouter).await
+    })
+    let refused = Request.get("http://d/not-101").unwrap().withHeader("upgrade", "shout")
+    let (res3, none) = upgradeOver(c3, &refused, DEFAULT_MAX_BODY_BYTES).await.unwrap()
+    assertEq(res3.status(), StatusCode.OK)
+    assertEq(res3.text().unwrap().asStr(), "plain")
+    assert(none.isNone())
+    srv3.await
+
+    // An upgrade request without an `upgrade` header is a caller error.
+    let (c4, _s4) = io.duplex(64)
+    let bad = Request.get("http://d/shout").unwrap()
+    assertEq(upgradeOver(c4, &bad, DEFAULT_MAX_BODY_BYTES).await.unwrapErr().kind(), ErrorKind.InvalidHeader)
+}
+
+@test
+async func clientUpgradeOverTcp() {
+    let listener = TcpListener.bind("127.0.0.1:0").await.unwrap()
+    let port = listener.localAddress().unwrap().port()
+    task.spawn(async {
+        let _ = http.serveListener(listener, upgradeRouter).await
+    })
+    let client = Client.new().withTimeout(Duration.fromSecs(5))
+    let req = Request.get(format("http://127.0.0.1:{port}/shout").asStr()).unwrap().withHeader("upgrade", "shout")
+    let (res, upgraded) = client.upgrade(req).await.unwrap()
+    assertEq(res.status(), StatusCode.SWITCHING_PROTOCOLS)
+    var io = upgraded.unwrap()
+    assert(io.tls().isNone())
+    io.writeAll("over tcp".asBytes()).await.unwrap()
+    var out: [uint8; 8] = [0; 8]
+    io.readExact(&mut out).await.unwrap()
+    assertEq(&out[..], "OVER TCP".asBytes())
+
+    let plain = Request.get(format("http://127.0.0.1:{port}/other").asStr()).unwrap().withHeader("upgrade", "shout")
+    let (res2, none) = client.upgrade(plain).await.unwrap()
+    assertEq(res2.status().asUint16(), 426)
+    assert(none.isNone())
 }

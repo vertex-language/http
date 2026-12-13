@@ -1,11 +1,18 @@
-// Lightweight HTTP URL parsing and relative resolution with zero-alloc
-// `SmallStr` / `Bytes`-backed components.
+// The request URL: scheme, host, port, path and query, in zero-alloc
+// `SmallStr` / `Bytes`-backed parts.
+//
+// Absolute URLs (client requests, redirects, absolute-form targets) are
+// parsed and resolved by the `url` package, by the WHATWG URL Standard, so
+// `http` sends the URL a browser would. The server's per-request target
+// parser stays here: a request target isn't a URL, and the hot path doesn't
+// allocate.
 
 package http
 
 import { fromUtf8Unchecked } from "str"
 import { Bytes } from "bytes"
 import { Debug, Display, Formatter, Result as FmtResult } from "fmt"
+import { Url as WebUrl, ParseError as UrlParseError, IntoUrl } from "url"
 
 /// A parsed HTTP/HTTPS URL (or origin-form request target on the server side).
 @derive(Clone, PartialEq, Eq, Debug)
@@ -18,38 +25,58 @@ public struct Url {
 }
 
 implement Url {
-    /// Parses an absolute `http://` or `https://` URL.
+    /// Parses an absolute `http://` or `https://` URL, by the WHATWG URL
+    /// Standard: percent-encoding, dot segments, IDNA and IP hosts are
+    /// handled as browsers handle them, and the fragment is dropped. A URL
+    /// with a username or password is refused, as `fetch` refuses it: put
+    /// credentials in an `authorization` header.
     public func parse(raw: &string) -> HttpResult<Url> {
-        let Some(sep) = raw.find("://") else {
-            return Err(Error.fromString(ErrorKind.InvalidUrl, format("missing scheme in URL `{raw}`")))
+        match WebUrl.parse(raw) {
+            Ok(u) => Url.fromUrl(&u)
+            Err(e) => Err(Error.fromString(ErrorKind.InvalidUrl, format("invalid URL `{raw}`: {e}")))
         }
-        let scheme = SmallStr.fromStrLower(&raw[..sep])
-        if scheme.asStr() != "http" && scheme.asStr() != "https" {
+    }
+
+    /// The request URL for a parsed `url.Url`: `http` or `https` only.
+    public func fromUrl(u: &WebUrl) -> HttpResult<Url> {
+        let scheme = u.scheme()
+        if scheme != "http" && scheme != "https" {
             return Err(Error.fromString(ErrorKind.UnsupportedScheme, format("unsupported URL scheme `{scheme}`")))
         }
-        let rest = &raw[sep + 3..]
-        // Strip fragment (`#...`) if present.
-        let noFrag = match rest.find("#") {
-            Some(i) => &rest[..i]
-            None => rest
+        if !u.username().isEmpty() || u.password().isSome() {
+            return Err(Error.new(ErrorKind.InvalidUrl, "a URL with a username or password isn't sent; use an authorization header"))
         }
-        // Split authority from path/query.
-        let slash = noFrag.find("/")
-        let qmark = noFrag.find("?")
-        let authEnd = match (slash, qmark) {
-            (Some(s), Some(q)) => if s < q { s } else { q }
-            (Some(s), None) => s
-            (None, Some(q)) => q
-            (None, None) => noFrag.len()
+        let Some(hostText) = u.hostStr() else {
+            return Err(Error.fromString(ErrorKind.InvalidUrl, format("no host in URL `{u}`")))
         }
-        let authority = &noFrag[..authEnd]
-        if authority.isEmpty() {
-            return Err(Error.fromString(ErrorKind.InvalidUrl, format("empty host in URL `{raw}`")))
+        // `http` keeps IPv6 hosts bare and adds brackets when writing.
+        let host = match hostText.stripPrefix("[") {
+            Some(inner) => inner.stripSuffix("]").unwrapOr(inner)
+            None => hostText
         }
-        let (host, port) = parseAuthority(authority, raw)?
-        let tail = &noFrag[authEnd..]
-        let (path, query) = splitPathQuery(tail)
-        Ok(Url { scheme, host, port, path, query })
+        let query = match u.query() {
+            Some(q) => Some(SmallStr.fromStr(q))
+            None => None
+        }
+        Ok(Url {
+            scheme: SmallStr.fromStr(scheme),
+            host: SmallStr.fromStr(host),
+            port: u.port(),
+            path: SmallStr.fromStr(u.path()),
+            query,
+        })
+    }
+
+    /// This URL as a `url.Url`. Fails only for a server-side target that
+    /// came without a `Host` header.
+    public func toUrl(&self) -> HttpResult<WebUrl> {
+        if self.host.isEmpty() {
+            return Err(Error.new(ErrorKind.InvalidUrl, "a request target without a host isn't an absolute URL"))
+        }
+        match WebUrl.parse(format("{self}").asStr()) {
+            Ok(u) => Ok(u)
+            Err(e) => Err(Error.fromString(ErrorKind.InvalidUrl, format("invalid URL `{self}`: {e}")))
+        }
     }
 
     /// Parses an origin-form request target such as `/items?limit=10` (used by
@@ -216,52 +243,23 @@ implement Url {
         }
     }
 
-    /// Resolves a redirect `Location` (absolute or relative) against this URL.
+    /// Resolves a redirect `Location` (absolute or relative) against this
+    /// URL, as a browser resolves a link on the page at this URL.
     public func resolve(&self, location: &string) -> HttpResult<Url> {
-        let loc = location.trim()
-        if loc.startsWith("http://") || loc.startsWith("https://") {
-            return Url.parse(loc)
+        let base = self.toUrl()?
+        match base.resolve(location.trim()) {
+            Ok(u) => Url.fromUrl(&u)
+            Err(e) => Err(Error.fromString(ErrorKind.InvalidUrl, format("invalid redirect location `{location}`: {e}")))
         }
-        if let Some(rest) = loc.stripPrefix("//") {
-            return Url.parse(format("{}://{rest}", self.scheme).asStr())
-        }
-        let noFrag = match loc.find("#") {
-            Some(i) => &loc[..i]
-            None => loc
-        }
-        if noFrag.startsWith("/") {
-            let (path, query) = splitPathQuery(noFrag)
-            return Ok(Url {
-                scheme: self.scheme.clone(),
-                host: self.host.clone(),
-                port: self.port,
-                path,
-                query,
-            })
-        }
-        if let Some(q) = noFrag.stripPrefix("?") {
-            return Ok(Url {
-                scheme: self.scheme.clone(),
-                host: self.host.clone(),
-                port: self.port,
-                path: self.path.clone(),
-                query: Some(SmallStr.fromStr(q)),
-            })
-        }
-        // Relative path: resolve against the directory of `self.path`.
-        let baseDir = match self.path.asStr().rfind("/") {
-            Some(i) => &self.path.asStr()[..i + 1]
-            None => "/"
-        }
-        let combined = format("{baseDir}{noFrag}")
-        let (path, query) = splitPathQuery(combined.asStr())
-        Ok(Url {
-            scheme: self.scheme.clone(),
-            host: self.host.clone(),
-            port: self.port,
-            path,
-            query,
-        })
+    }
+}
+
+/// Converts any `url.IntoUrl` (a `&string`, a `string`, a `url.Url`) into
+/// the request URL, for `Request.get` and the other constructors.
+internal func intoRequestUrl<U: IntoUrl>(target: U) -> HttpResult<Url> {
+    match target.intoUrl() {
+        Ok(u) => Url.fromUrl(&u)
+        Err(e) => Err(Error.fromString(ErrorKind.InvalidUrl, format("invalid URL: {e}")))
     }
 }
 

@@ -23,8 +23,6 @@ On Windows, run it in [WSL](https://learn.microsoft.com/windows/wsl/install) for
 
 Then add `http` to your module:
 
-Add `http` to your Vertex project:
-
 ```bash
 vertex add http --git https://github.com/vertex-language/http
 ```
@@ -319,6 +317,40 @@ let done = decoder.decode(&mut wire, &mut decoded)?
 assert(done)
 ```
 
+### Protocol Upgrades (WebSocket and Others)
+
+A handler can answer `101 Switching Protocols` and take over the connection: the server sends the response, then runs the hook with the raw stream, in the connection's own task. Bytes the client sent after the request are kept. This is what [`websocket`](https://github.com/vertex-language/websocket) is built on; use that for WebSockets.
+
+```vertex
+import { Request, Response, Upgraded } from "http"
+
+async func app(req: Request) -> Response {
+    if req.header("upgrade") != Some("echo") {
+        return Response.new(StatusCode.UPGRADE_REQUIRED).withHeader("upgrade", "echo")
+    }
+    Response.switchingProtocols("echo").withUpgrade(async func(var io: Upgraded) {
+        var buf: [uint8; 4096] = [0; 4096]
+        loop {
+            let n = io.read(&mut buf).await.unwrapOr(0)
+            if n == 0 || io.writeAll(&buf[..n]).await.isErr() { break }
+        }
+    })
+}
+```
+
+On the client, `Client.upgrade(req)` (or `http.upgradeOver(stream, &req, maxBodyBytes)` over your own stream) returns the response and, on a `101`, the `Upgraded` stream. `Upgraded.tls()` gives the TLS details for HTTPS.
+
+### URLs
+
+`Request.get` and the other constructors take a `&string`, a `string` or a [`url.Url`](https://github.com/vertex-language/url). Absolute URLs and redirects are parsed and resolved by the `url` package, as browsers do: percent-encoding, `..` segments, IDNA and IPv6 hosts. A URL with a username or password is refused, as `fetch` refuses it. `Url.fromUrl(&u)` and `.toUrl()` convert between the two types.
+
+```vertex
+import { Url } from "url"
+
+let search = Url.parse("https://api.example.com/v1/")?.joinPath("search")?.withQueryParam("q", "café")
+let res = client.send(Request.get(&search)?).await?
+```
+
 ---
 
 ## Benchmarks
@@ -364,16 +396,17 @@ Measured on Apple Silicon macOS (4 P-cores + 4 E-cores, loopback) comparing `ver
 | --- | --- |
 | `http.get(url)` | Async `GET` helper using default `Client`. |
 | `http.getBlocking(url)` | Blocking `GET` helper (no async runtime needed). |
-| `http.Client` | `Client.new()`, `.withMaxRedirects(n)`, `.withTimeout(dur)`, `.withMaxBodyBytes(n)`, `.withTls(tls.ClientConfig)`, `.send(req).await`, `.get(url).await`, `.post(url, body).await`, `.sendBlocking(req)`, `.getBlocking(url)`. |
+| `http.Client` | `Client.new()`, `.withMaxRedirects(n)`, `.withTimeout(dur)`, `.withMaxBodyBytes(n)`, `.withTls(tls.ClientConfig)`, `.send(req).await`, `.get(url).await`, `.post(url, body).await`, `.sendBlocking(req)`, `.getBlocking(url)`, `.upgrade(req).await`. |
 | `http.sendOver(stream, &req, maxBodyBytes)` | Sends one request (`Connection: close`) over any async `Reader + Writer`. |
 | `http.sendOverWithBuffer(stream, &mut readBuf, &req, keepAlive, maxBodyBytes)` | Sends one request over a reusable keep-alive connection, returning `(Response, keepAlive)`. |
+| `http.upgradeOver(stream, &req, maxBodyBytes)` | Sends an upgrade request over any async `Reader + Writer`, returning `(Response, Option<Upgraded>)`. `Client.upgrade(req)` does the same over a new connection. |
 
 ### `Request` and `Response`
 
 | Type | Builders & Accessors |
 | --- | --- |
 | `Request` | Constructors: `Request.new(method, url)`, `Request.get(url)`, `Request.head(url)`, `Request.post(url)`, `Request.put(url)`, `Request.delete(url)`.<br>Modifiers: `.withHeader(name, value)`, `.withAppendedHeader(name, value)`, `.withBody(bytes)`, `.withTextBody(text)`.<br>Accessors: `.method()`, `.url()`, `.version()`, `.path()`, `.query()`, `.headers()`, `.headersMut()`, `.header(name)`, `.body()`, `.intoBody()`, `.text()`, `.tls()` (on a server, the TLS `ConnectionInfo`, or `None` for plain HTTP). |
-| `Response` | Constructors: `Response.new(status)`, `Response.ok()`, `Response.fromText(body)`, `Response.fromBytes(body)`, `Response.notFound()`, `Response.badRequest(msg)`, `Response.redirect(location)`.<br>Modifiers: `.withStatus(status)`, `.withHeader(name, value)`, `.withAppendedHeader(name, value)`, `.withBody(bytes)`, `.withTextBody(text)`.<br>Accessors: `.status()`, `.version()`, `.headers()`, `.headersMut()`, `.header(name)`, `.body()`, `.intoBody()`, `.text()`. |
+| `Response` | Constructors: `Response.new(status)`, `Response.ok()`, `Response.fromText(body)`, `Response.fromBytes(body)`, `Response.notFound()`, `Response.badRequest(msg)`, `Response.redirect(location)`, `Response.switchingProtocols(protocol)`.<br>Modifiers: `.withUpgrade(hook)` (runs `hook(Upgraded)` after a `101`), `.withStatus(status)`, `.withHeader(name, value)`, `.withAppendedHeader(name, value)`, `.withBody(bytes)`, `.withTextBody(text)`.<br>Accessors: `.status()`, `.version()`, `.headers()`, `.headersMut()`, `.header(name)`, `.body()`, `.intoBody()`, `.text()`. |
 
 ### Core Types
 
@@ -381,9 +414,10 @@ Measured on Apple Silicon macOS (4 P-cores + 4 E-cores, loopback) comparing `ver
 | --- | --- |
 | `Method` | `Get`, `Head`, `Post`, `Put`, `Delete`, `Patch`, `Options`, `Connect`, `Trace`, `Custom(string)`; `Method.parse(s)`, `.asStr()`. |
 | `Version` | `Http10`, `Http11`; `Version.parse(s)`, `.asStr()`. |
-| `StatusCode` | Constants: `CONTINUE` (100), `SWITCHING_PROTOCOLS` (101), `OK` (200), `CREATED` (201), `ACCEPTED` (202), `NO_CONTENT` (204), `PARTIAL_CONTENT` (206), `MOVED_PERMANENTLY` (301), `FOUND` (302), `SEE_OTHER` (303), `NOT_MODIFIED` (304), `TEMPORARY_REDIRECT` (307), `PERMANENT_REDIRECT` (308), `BAD_REQUEST` (400), `UNAUTHORIZED` (401), `FORBIDDEN` (403), `NOT_FOUND` (404), `METHOD_NOT_ALLOWED` (405), `REQUEST_TIMEOUT` (408), `CONFLICT` (409), `GONE` (410), `LENGTH_REQUIRED` (411), `PAYLOAD_TOO_LARGE` (413), `TOO_MANY_REQUESTS` (429), `INTERNAL_SERVER_ERROR` (500), `NOT_IMPLEMENTED` (501), `BAD_GATEWAY` (502), `SERVICE_UNAVAILABLE` (503), `GATEWAY_TIMEOUT` (504).<br>Methods: `StatusCode.fromUint16(code)`, `.asUint16()`, `.canonicalReason()`, `.isInformational()`, `.isSuccess()`, `.isRedirection()`, `.isClientError()`, `.isServerError()`. |
+| `StatusCode` | Constants: `CONTINUE` (100), `SWITCHING_PROTOCOLS` (101), `OK` (200), `CREATED` (201), `ACCEPTED` (202), `NO_CONTENT` (204), `PARTIAL_CONTENT` (206), `MOVED_PERMANENTLY` (301), `FOUND` (302), `SEE_OTHER` (303), `NOT_MODIFIED` (304), `TEMPORARY_REDIRECT` (307), `PERMANENT_REDIRECT` (308), `BAD_REQUEST` (400), `UNAUTHORIZED` (401), `FORBIDDEN` (403), `NOT_FOUND` (404), `METHOD_NOT_ALLOWED` (405), `REQUEST_TIMEOUT` (408), `CONFLICT` (409), `GONE` (410), `LENGTH_REQUIRED` (411), `PAYLOAD_TOO_LARGE` (413), `UPGRADE_REQUIRED` (426), `TOO_MANY_REQUESTS` (429), `INTERNAL_SERVER_ERROR` (500), `NOT_IMPLEMENTED` (501), `BAD_GATEWAY` (502), `SERVICE_UNAVAILABLE` (503), `GATEWAY_TIMEOUT` (504).<br>Methods: `StatusCode.fromUint16(code)`, `.asUint16()`, `.canonicalReason()`, `.isInformational()`, `.isSuccess()`, `.isRedirection()`, `.isClientError()`, `.isServerError()`. |
 | `HeaderMap` | `HeaderMap.new()`, `.len()`, `.isEmpty()`, `.insert(name, value)`, `.append(name, value)`, `.get(name)`, `.getAll(name)`, `.containsKey(name)`, `.remove(name)`, `.entries() -> Vec<HeaderField>`. Case-insensitive lookups with 8 inline slots. |
-| `Url` | `Url.parse(raw)`, `Url.fromTarget(target, hostHeader)`, `.scheme()`, `.host()`, `.port()`, `.effectivePort()`, `.path()`, `.query()`, `.socketAddress()`, `.hostHeader()`, `.requestTarget()`, `.resolve(location)`. |
+| `Url` | The request URL. `Url.parse(raw)`, `Url.fromUrl(&url.Url)`, `Url.fromTarget(target, hostHeader)`, `.toUrl()`, `.scheme()`, `.host()`, `.port()`, `.effectivePort()`, `.path()`, `.query()`, `.socketAddress()`, `.hostHeader()`, `.requestTarget()`, `.resolve(location)`. |
+| `Upgraded` | The connection after a `101`: `Reader + Writer`, `.tls()`, `.readAhead()`, `Upgraded.new(stream, readAhead)`. |
 
 ### Sans-I/O Codec & Limits
 

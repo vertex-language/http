@@ -6,6 +6,7 @@ import { fromUtf8 } from "str"
 import { Bytes } from "bytes"
 import { Arc } from "sync"
 import tls from "tls"
+import { IntoUrl } from "url"
 
 /// An HTTP request.
 @derive(Clone, Debug)
@@ -30,24 +31,24 @@ implement Request {
         }
     }
 
-    public func get(url: &string) -> HttpResult<Request> {
-        Ok(Request.new(Method.Get, Url.parse(url)?))
+    public func get<U: IntoUrl>(target: U) -> HttpResult<Request> {
+        Ok(Request.new(Method.Get, intoRequestUrl(target)?))
     }
 
-    public func head(url: &string) -> HttpResult<Request> {
-        Ok(Request.new(Method.Head, Url.parse(url)?))
+    public func head<U: IntoUrl>(target: U) -> HttpResult<Request> {
+        Ok(Request.new(Method.Head, intoRequestUrl(target)?))
     }
 
-    public func post(url: &string) -> HttpResult<Request> {
-        Ok(Request.new(Method.Post, Url.parse(url)?))
+    public func post<U: IntoUrl>(target: U) -> HttpResult<Request> {
+        Ok(Request.new(Method.Post, intoRequestUrl(target)?))
     }
 
-    public func put(url: &string) -> HttpResult<Request> {
-        Ok(Request.new(Method.Put, Url.parse(url)?))
+    public func put<U: IntoUrl>(target: U) -> HttpResult<Request> {
+        Ok(Request.new(Method.Put, intoRequestUrl(target)?))
     }
 
-    public func delete(url: &string) -> HttpResult<Request> {
-        Ok(Request.new(Method.Delete, Url.parse(url)?))
+    public func delete<U: IntoUrl>(target: U) -> HttpResult<Request> {
+        Ok(Request.new(Method.Delete, intoRequestUrl(target)?))
     }
 
     public func withHeader(var self, name: &string, value: &string) -> Request {
@@ -108,6 +109,7 @@ public struct Response {
     version: Version
     headers: HeaderMap
     body: Bytes
+    upgrade: Option<UpgradeHook>
 }
 
 implement Response {
@@ -117,7 +119,17 @@ implement Response {
             version: Version.Http11,
             headers: HeaderMap.new(),
             body: Bytes.new(),
+            upgrade: None,
         }
+    }
+
+    /// A `101 Switching Protocols` response to `protocol` (`Connection:
+    /// upgrade`, `Upgrade: protocol`). Add the code that takes the connection
+    /// over with `withUpgrade`.
+    public func switchingProtocols(protocol: &string) -> Response {
+        Response.new(StatusCode.SWITCHING_PROTOCOLS)
+            .withHeader("connection", "upgrade")
+            .withHeader("upgrade", protocol)
     }
 
     public func ok() -> Response { Response.new(StatusCode.OK) }
@@ -175,6 +187,20 @@ implement Response {
         self.body = Bytes.copyFromSlice(text.asBytes())
         self
     }
+
+    /// Runs `hook` on the connection after this response is written, in
+    /// place of more HTTP. Only a `101` response runs its hook; any other
+    /// drops it, so a handler can't take a connection over by mistake.
+    ///
+    /// The hook runs in the connection's task, on the same core under
+    /// `http.serve`. The connection closes when the hook returns.
+    public func withUpgrade<F: FnOnce(Upgraded) -> Fut + Send + static, Fut: Future<Output = ()> + Send + static>(var self, hook: F) -> Response {
+        self.upgrade = Some(UpgradeHook.new(hook))
+        self
+    }
+
+    /// Whether this response carries an upgrade hook.
+    public func hasUpgrade(&self) -> bool { self.upgrade.isSome() }
 
     public func status(&self) -> StatusCode { self.status }
     public func version(&self) -> Version { self.version }

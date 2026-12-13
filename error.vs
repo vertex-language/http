@@ -6,6 +6,7 @@ import { Debug, Display, Formatter, Result as FmtResult } from "fmt"
 import { Error as CoreError } from "error"
 import { Error as IoError } from "io"
 import tls from "tls"
+import { ParseError as UrlParseError } from "url"
 
 /// Categories of HTTP errors.
 @derive(Clone, Copy, PartialEq, Eq, Debug)
@@ -67,6 +68,10 @@ implement Error {
 
 implement From<IoError> for Error {
     func from(err: IoError) -> Error { Error.fromIo(err) }
+}
+
+implement From<UrlParseError> for Error {
+    func from(err: UrlParseError) -> Error { Error.fromString(ErrorKind.InvalidUrl, format("invalid URL: {err}")) }
 }
 
 implement From<tls.Error> for Error {

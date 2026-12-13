@@ -59,19 +59,20 @@ async func flushWriteBuf<S: Writer>(stream: &mut S, writeBuf: &mut ByteBuffer) -
 
 /// Serves HTTP/1.1 requests on a single connection (any `io.Reader + io.Writer`,
 /// including `TcpStream` or an in-memory `io.DuplexStream`) until the peer
-/// closes the connection or requests `Connection: close`.
+/// closes the connection or requests `Connection: close`, or a handler's
+/// `101` response takes the connection over (`Response.withUpgrade`).
 ///
 /// Reuses connection read/write buffers, coalesces pipelined responses into a
 /// single write, uses `writeVectored` for larger bodies, and emits a cached
 /// RFC 9110 `Date` header.
-public async func serveConnection<S: Reader + Writer, F: Fn(Request) -> Fut, Fut: Future<Output = Response>>(
+public async func serveConnection<S: Reader + Writer + Send + static, F: Fn(Request) -> Fut, Fut: Future<Output = Response>>(
     stream: S,
     handler: &F,
 ) -> HttpResult<()> {
     serveConnectionWith(stream, handler, None).await
 }
 
-async func serveConnectionWith<S: Reader + Writer, F: Fn(Request) -> Fut, Fut: Future<Output = Response>>(
+async func serveConnectionWith<S: Reader + Writer + Send + static, F: Fn(Request) -> Fut, Fut: Future<Output = Response>>(
     var stream: S,
     handler: &F,
     tlsInfo: Option<Arc<tls.ConnectionInfo>>,
@@ -156,7 +157,23 @@ async func serveConnectionWith<S: Reader + Writer, F: Fn(Request) -> Fut, Fut: F
             tlsInfo: tlsInfo.clone(),
         }
 
-        let res = handler(req).await
+        var res = handler(req).await
+
+        // A `101` with a hook takes the connection over: write the response
+        // (after any pipelined ones), then hand the stream and whatever the
+        // client sent past this request to the hook, on this task.
+        if res.status == StatusCode.SWITCHING_PROTOCOLS {
+            if let Some(slot) = res.upgrade.take() {
+                if let Some(var hook) = slot.take() {
+                    let _ = encodeResponseInto(&mut writeBuf, &res, true, false, true, Some(dateCache.headerLine()), true)?
+                    flushWriteBuf(&mut stream, &mut writeBuf).await?
+                    let readAhead = buf.split().freeze()
+                    hook.run(Upgraded.new(stream, readAhead).withTlsInfo(tlsInfo)).await
+                    return Ok(())
+                }
+            }
+        }
+
         // `req` (and its `rawHead` ref) has been dropped; reclaim `buf` back to
         // offset 0 immediately when drained so keep-alive never reallocates.
         if buf.isEmpty() {

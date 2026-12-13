@@ -8,6 +8,7 @@ import { TcpStream } from "net"
 import { Duration } from "time"
 import "task"
 import tls from "tls"
+import { Arc } from "sync"
 import { Debug, Formatter, Result as FmtResult } from "fmt"
 
 /// Reads an HTTP body asynchronously according to `mode`, leaving any
@@ -153,8 +154,69 @@ public async func sendOverWithBuffer<S: Reader + Writer>(
             version: head.version,
             headers: head.headers,
             body,
+            upgrade: None,
         },
         canKeepAlive,
+    ))
+}
+
+/// Sends `req` over `stream` as an upgrade request (`Connection: upgrade`).
+/// If the server answers `101 Switching Protocols`, returns the response and
+/// the stream as an `Upgraded`, with any bytes the server sent after its
+/// head. Otherwise returns the response, with its body, and `None`.
+///
+/// `req` must carry an `upgrade` header naming the protocol.
+public async func upgradeOver<S: Reader + Writer + Send + static>(
+    var stream: S,
+    req: &Request,
+    maxBodyBytes: uint64,
+) -> HttpResult<(Response, Option<Upgraded>)> {
+    if !req.headers.containsKey("upgrade") {
+        return Err(Error.new(ErrorKind.InvalidHeader, "an upgrade request needs an `upgrade` header"))
+    }
+    var withConnection: Request
+    let toSend = if req.headers.containsKey("connection") {
+        req
+    } else {
+        withConnection = req.clone().withHeader("connection", "upgrade")
+        &withConnection
+    }
+    let encoded = encodeRequest(toSend, false)?
+    stream.writeAll(encoded.asSlice()).await?
+    stream.flush().await?
+
+    var readBuf = ByteBuffer.new()
+    let head = loop {
+        if let Some((h, consumed)) = parseResponseHead(readBuf.asSlice(), false)? {
+            readBuf.advance(consumed)
+            break h
+        }
+        let n = stream.readBuf(&mut readBuf).await?
+        if n == 0 {
+            return Err(Error.new(ErrorKind.ConnectionClosed, "connection closed before response headers"))
+        }
+    }
+    if head.status == StatusCode.SWITCHING_PROTOCOLS {
+        let res = Response {
+            status: head.status,
+            version: head.version,
+            headers: head.headers,
+            body: Bytes.new(),
+            upgrade: None,
+        }
+        let readAhead = readBuf.split().freeze()
+        return Ok((res, Some(Upgraded.new(stream, readAhead))))
+    }
+    let body = readBody(&mut stream, &mut readBuf, head.bodyMode, maxBodyBytes).await?
+    Ok((
+        Response {
+            status: head.status,
+            version: head.version,
+            headers: head.headers,
+            body,
+            upgrade: None,
+        },
+        None,
     ))
 }
 
@@ -187,6 +249,7 @@ func sendOverBlocking<S: BlockingReader + BlockingWriter>(
         version: head.version,
         headers: head.headers,
         body,
+        upgrade: None,
     })
 }
 
@@ -315,6 +378,37 @@ implement Client {
         }
     }
 
+    /// Sends `req` as an upgrade request (it must carry an `upgrade`
+    /// header) and returns the response, and the connection if the status
+    /// is `101`. Redirects aren't followed. The client's timeout covers
+    /// connecting, TLS and the response head.
+    ///
+    /// ```vertex
+    /// let req = Request.get("http://127.0.0.1:8080/chat")?.withHeader("upgrade", "my-protocol")
+    /// match client.upgrade(req).await? {
+    ///     (_, Some(io)) => { /* speak my-protocol over `io` */ }
+    ///     (res, None) => println("refused: {}", res.status())
+    /// }
+    /// ```
+    public async func upgrade(&self, req: Request) -> HttpResult<(Response, Option<Upgraded>)> {
+        let secure = req.url.scheme() == "https"
+        if !secure && req.url.scheme() != "http" {
+            return Err(Error.fromString(
+                ErrorKind.UnsupportedScheme,
+                format("unsupported URL scheme `{}`", req.url.scheme()),
+            ))
+        }
+        match self.timeout {
+            Some(dur) => {
+                match task.timeout(dur, self.upgradeOnce(secure, &req)).await {
+                    Ok(r) => r
+                    Err(_) => Err(Error.new(ErrorKind.TimedOut, "HTTP upgrade timed out"))
+                }
+            }
+            None => self.upgradeOnce(secure, &req).await
+        }
+    }
+
     public async func get(&self, url: &string) -> HttpResult<Response> {
         self.send(Request.get(url)?).await
     }
@@ -376,6 +470,20 @@ implement Debug for Client {
 }
 
 implement Client {
+    async func upgradeOnce(&self, secure: bool, req: &Request) -> HttpResult<(Response, Option<Upgraded>)> {
+        let addr = req.url.socketAddress()
+        let stream = TcpStream.connect(addr.asStr()).await?
+        let _ = stream.setNoDelay(true)
+        if secure {
+            let secureStream = self.tlsConfig().connect(req.url.host(), stream).await?
+            let info = Arc.new(secureStream.info().clone())
+            let (res, io) = upgradeOver(secureStream, req, self.maxBodyBytes).await?
+            Ok((res, io.map(func(u: Upgraded) -> Upgraded { u.withTlsInfo(Some(info)) })))
+        } else {
+            upgradeOver(stream, req, self.maxBodyBytes).await
+        }
+    }
+
     async func sendOnceAsync(&self, addr: &string, secure: bool, req: &Request) -> HttpResult<Response> {
         let stream = TcpStream.connect(addr).await?
         if secure {
