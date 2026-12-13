@@ -19,7 +19,7 @@ Install Vertex, if you haven't yet:
 curl -fsSL https://vertex-language.github.io/install.sh | sh
 ```
 
-On Windows, run `irm https://vertex-language.github.io/install.ps1 | iex` in PowerShell.
+On Windows, run it in [WSL](https://learn.microsoft.com/windows/wsl/install) for now: Vertex can't link programs on Windows yet.
 
 Then add `http` to your module:
 
