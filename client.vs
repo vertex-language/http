@@ -253,15 +253,15 @@ func sendOverBlocking<S: BlockingReader + BlockingWriter>(
     })
 }
 
-/// Applies redirect rules (RFC 9110 §15.4) if `res` is a redirect with a
+/// Applies redirect rules (RFC 9110 §15.4) given a status code and optional
 /// `Location` header, returning the next `Request` or `None` if done.
-func nextRedirect(req: &Request, res: &Response) -> HttpResult<Option<Request>> {
-    let code = res.status.asUint16()
+func nextRedirectParts(req: &Request, status: StatusCode, location: Option<&string>) -> HttpResult<Option<Request>> {
+    let code = status.asUint16()
     let isRedirect = code == 301 || code == 302 || code == 303 || code == 307 || code == 308
     if !isRedirect {
         return Ok(None)
     }
-    let Some(loc) = res.header("location") else {
+    let Some(loc) = location else {
         return Ok(None)
     }
     let nextUrl = req.url.resolve(loc)?
@@ -294,10 +294,23 @@ func nextRedirect(req: &Request, res: &Response) -> HttpResult<Option<Request>> 
     }))
 }
 
+func nextRedirect(req: &Request, res: &Response) -> HttpResult<Option<Request>> {
+    nextRedirectParts(req, res.status, res.header("location"))
+}
+
+/// How a `Client` handles HTTP redirect responses (`301`, `302`, `303`, `307`, `308`).
+@derive(Clone, Copy, PartialEq, Eq, Debug)
+public enum Redirects {
+    /// Do not follow redirects; return the 3xx response directly.
+    None
+    /// Follow up to `n` redirects, returning `ErrorKind.TooManyRedirects` if exceeded.
+    Limited(uint)
+}
+
 /// Configurable HTTP/1.1 client supporting both async and blocking requests.
 @derive(Clone)
 public struct Client {
-    maxRedirects: uint
+    redirects: Redirects
     timeout: Option<Duration>
     maxBodyBytes: uint64
     tls: Option<tls.ClientConfig>
@@ -306,15 +319,24 @@ public struct Client {
 implement Client {
     public func new() -> Client {
         Client {
-            maxRedirects: 10,
+            redirects: Redirects.Limited(10),
             timeout: None,
             maxBodyBytes: DEFAULT_MAX_BODY_BYTES,
             tls: None,
         }
     }
 
+    /// Sets the redirect policy (`Redirects.None` returns 3xx responses directly;
+    /// `Redirects.Limited(n)` follows up to `n` redirects).
+    public func withRedirects(var self, policy: Redirects) -> Client {
+        self.redirects = policy
+        self
+    }
+
+    /// Sets the maximum number of redirects to follow. `0` disables redirect
+    /// following (`Redirects.None`) so 3xx responses are returned directly.
     public func withMaxRedirects(var self, n: uint) -> Client {
-        self.maxRedirects = n
+        self.redirects = if n == 0 { Redirects.None } else { Redirects.Limited(n) }
         self
     }
 
@@ -365,15 +387,64 @@ implement Client {
                 }
                 None => self.sendOnceAsync(addr.asStr(), secure, &req).await?
             }
-            match nextRedirect(&req, &res)? {
-                Some(next) => {
-                    if hops >= self.maxRedirects {
-                        return Err(Error.new(ErrorKind.TooManyRedirects, "too many HTTP redirects"))
+            match self.redirects {
+                Redirects.None => return Ok(res)
+                Redirects.Limited(limit) => {
+                    match nextRedirect(&req, &res)? {
+                        Some(next) => {
+                            if hops >= limit {
+                                return Err(Error.new(ErrorKind.TooManyRedirects, "too many HTTP redirects"))
+                            }
+                            hops += 1
+                            req = next
+                        }
+                        None => return Ok(res)
                     }
-                    hops += 1
-                    req = next
                 }
-                None => return Ok(res)
+            }
+        }
+    }
+
+    /// Sends `req` asynchronously and returns a `StreamingResponse` once the
+    /// response headers arrive, without buffering the body in memory.
+    ///
+    /// Follows redirects according to `self.redirects`. The client's timeout
+    /// covers connecting, TLS, and reading the response headers (not the full
+    /// body transfer).
+    public async func sendStreaming(&self, var req: Request) -> HttpResult<StreamingResponse> {
+        var hops: uint = 0
+        loop {
+            let secure = req.url.scheme() == "https"
+            if !secure && req.url.scheme() != "http" {
+                return Err(Error.fromString(
+                    ErrorKind.UnsupportedScheme,
+                    format("unsupported URL scheme `{}`", req.url.scheme()),
+                ))
+            }
+            let addr = req.url.socketAddress()
+            let res = match self.timeout {
+                Some(dur) => {
+                    match task.timeout(dur, self.sendStreamingOnceAsync(addr.asStr(), secure, &req)).await {
+                        Ok(r) => r?
+                        Err(_) => return Err(Error.new(ErrorKind.TimedOut, "HTTP request timed out"))
+                    }
+                }
+                None => self.sendStreamingOnceAsync(addr.asStr(), secure, &req).await?
+            }
+            match self.redirects {
+                Redirects.None => return Ok(res)
+                Redirects.Limited(limit) => {
+                    match nextRedirectParts(&req, res.status(), res.header("location"))? {
+                        Some(next) => {
+                            if hops >= limit {
+                                return Err(Error.new(ErrorKind.TooManyRedirects, "too many HTTP redirects"))
+                            }
+                            hops += 1
+                            req = next
+                        }
+                        None => return Ok(res)
+                    }
+                }
             }
         }
     }
@@ -440,15 +511,61 @@ implement Client {
             } else {
                 sendOverBlocking(&mut stream, &req, self.maxBodyBytes)?
             }
-            match nextRedirect(&req, &res)? {
-                Some(next) => {
-                    if hops >= self.maxRedirects {
-                        return Err(Error.new(ErrorKind.TooManyRedirects, "too many HTTP redirects"))
+            match self.redirects {
+                Redirects.None => return Ok(res)
+                Redirects.Limited(limit) => {
+                    match nextRedirect(&req, &res)? {
+                        Some(next) => {
+                            if hops >= limit {
+                                return Err(Error.new(ErrorKind.TooManyRedirects, "too many HTTP redirects"))
+                            }
+                            hops += 1
+                            req = next
+                        }
+                        None => return Ok(res)
                     }
-                    hops += 1
-                    req = next
                 }
-                None => return Ok(res)
+            }
+        }
+    }
+
+    /// Blocking form of `sendStreaming`, running without an async runtime.
+    public func sendStreamingBlocking(&self, var req: Request) -> HttpResult<BlockingStreamingResponse> {
+        var hops: uint = 0
+        loop {
+            let secure = req.url.scheme() == "https"
+            if !secure && req.url.scheme() != "http" {
+                return Err(Error.fromString(
+                    ErrorKind.UnsupportedScheme,
+                    format("unsupported URL scheme `{}`", req.url.scheme()),
+                ))
+            }
+            let addr = req.url.socketAddress()
+            let stream = TcpStream.connectBlocking(addr.asStr())?
+            if let Some(dur) = self.timeout {
+                stream.setReadTimeout(Some(dur))?
+                stream.setWriteTimeout(Some(dur))?
+            }
+            let res = if secure {
+                let secureStream = self.tlsConfig().connectBlocking(req.url.host(), stream)?
+                sendStreamingOverBlocking(secureStream, &req)?
+            } else {
+                sendStreamingOverBlocking(stream, &req)?
+            }
+            match self.redirects {
+                Redirects.None => return Ok(res)
+                Redirects.Limited(limit) => {
+                    match nextRedirectParts(&req, res.status(), res.header("location"))? {
+                        Some(next) => {
+                            if hops >= limit {
+                                return Err(Error.new(ErrorKind.TooManyRedirects, "too many HTTP redirects"))
+                            }
+                            hops += 1
+                            req = next
+                        }
+                        None => return Ok(res)
+                    }
+                }
             }
         }
     }
@@ -461,7 +578,7 @@ implement Client {
 implement Debug for Client {
     func fmt(&self, f: &mut Formatter) -> FmtResult {
         f.debugStruct("Client")
-            .field("maxRedirects", &self.maxRedirects)
+            .field("redirects", &self.redirects)
             .field("timeout", &self.timeout)
             .field("maxBodyBytes", &self.maxBodyBytes)
             .field("customTls", &self.tls.isSome())
@@ -492,6 +609,16 @@ implement Client {
         } else {
             var plain = stream
             sendOver(&mut plain, req, self.maxBodyBytes).await
+        }
+    }
+
+    async func sendStreamingOnceAsync(&self, addr: &string, secure: bool, req: &Request) -> HttpResult<StreamingResponse> {
+        let stream = TcpStream.connect(addr).await?
+        if secure {
+            let secureStream = self.tlsConfig().connect(req.url.host(), stream).await?
+            sendStreamingOver(secureStream, req).await
+        } else {
+            sendStreamingOver(stream, req).await
         }
     }
 }

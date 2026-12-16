@@ -6,10 +6,10 @@ import {
     ErrorKind, BodyMode, ChunkDecoder, DEFAULT_MAX_BODY_BYTES,
     parseRequestHead, parseResponseHead, encodeChunked,
     serveConnection, serveWithShutdown, sendOverWithBuffer, serveTlsListener,
-    Upgraded, upgradeOver,
+    Upgraded, upgradeOver, Redirects, ContentRange, sendStreamingOver,
 } from "http"
 import { Bytes, ByteBuffer } from "bytes"
-import { Reader, Writer } from "io"
+import { Reader, Writer, BlockingReader } from "io"
 import { TcpListener } from "net"
 import { Duration } from "time"
 import "io"
@@ -611,4 +611,200 @@ async func clientUpgradeOverTcp() {
     let (res2, none) = client.upgrade(plain).await.unwrap()
     assertEq(res2.status().asUint16(), 426)
     assert(none.isNone())
+}
+
+// --- 6. Redirect policy, HTTP ranges, and streaming responses ---
+
+@test
+func contentRangeParsingAndRequestRangeBuilder() {
+    let req1 = Request.get("http://example.com/file").unwrap().withRange(0, Some(99))
+    assertEq(req1.header("range"), Some("bytes=0-99"))
+
+    let req2 = Request.get("http://example.com/file").unwrap().withRangeFrom(512)
+    assertEq(req2.header("range"), Some("bytes=512-"))
+
+    let cr1 = ContentRange.parse("bytes 100-199/1000").unwrap()
+    assertEq(cr1.start, Some(100))
+    assertEq(cr1.end, Some(199))
+    assertEq(cr1.total, Some(1000))
+    assertEq(cr1.len(), Some(100))
+
+    let cr2 = ContentRange.parse("BYTES 0-0/*").unwrap()
+    assertEq(cr2.start, Some(0))
+    assertEq(cr2.end, Some(0))
+    assertEq(cr2.total, None)
+    assertEq(cr2.len(), Some(1))
+
+    let cr3 = ContentRange.parse("bytes */500").unwrap()
+    assertEq(cr3.start, None)
+    assertEq(cr3.end, None)
+    assertEq(cr3.total, Some(500))
+    assertEq(cr3.len(), None)
+
+    assert(ContentRange.parse("bytes */*").isNone())
+    assert(ContentRange.parse("bytes 200-100/1000").isNone())
+    assert(ContentRange.parse("bytes 0-1000/1000").isNone())
+    assert(ContentRange.parse("items 0-5/10").isNone())
+
+    let res = Response.new(StatusCode.PARTIAL_CONTENT).withHeader("content-range", "bytes 10-19/50")
+    assertEq(res.contentRange(), Some(ContentRange { start: Some(10), end: Some(19), total: Some(50) }))
+}
+
+@test
+async func streamingOverDuplexChunkedUntilEofAndTruncated() {
+    // 1. Chunked response streamed incrementally.
+    let (c1, var s1) = io.duplex(256)
+    let srv1 = task.spawn(async {
+        var reqBuf = ByteBuffer.new()
+        loop {
+            let n = s1.readBuf(&mut reqBuf).await.unwrap()
+            if n == 0 || reqBuf.asSlice().len() >= 4 {
+                if let Some(_) = parseRequestHead(reqBuf.asSlice()).unwrap() {
+                    break
+                }
+            }
+        }
+        s1.writeAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".asBytes()).await.unwrap()
+        s1.writeAll("5\r\nhello\r\n".asBytes()).await.unwrap()
+        s1.writeAll("7\r\n, world\r\n0\r\n\r\n".asBytes()).await.unwrap()
+        s1.close().await.unwrap()
+    })
+    var sr1 = sendStreamingOver(c1, &Request.get("http://d/chunked").unwrap()).await.unwrap()
+    assertEq(sr1.status(), StatusCode.OK)
+    var out1: Vec<uint8> = Vec.new()
+    var tiny: [uint8; 3] = [0; 3]
+    loop {
+        let n = sr1.read(&mut tiny).await.unwrap()
+        if n == 0 { break }
+        out1.extendFromSlice(&tiny[..n])
+    }
+    assertEq(out1.asSlice(), "hello, world".asBytes())
+    srv1.await
+
+    // 2. Until-EOF body (HTTP/1.0 without Content-Length).
+    let (c2, var s2) = io.duplex(256)
+    let srv2 = task.spawn(async {
+        var reqBuf = ByteBuffer.new()
+        loop {
+            let _ = s2.readBuf(&mut reqBuf).await.unwrap()
+            if let Some(_) = parseRequestHead(reqBuf.asSlice()).unwrap() {
+                break
+            }
+        }
+        s2.writeAll("HTTP/1.0 200 OK\r\n\r\nuntil eof payload".asBytes()).await.unwrap()
+        s2.close().await.unwrap()
+    })
+    var sr2 = sendStreamingOver(c2, &Request.get("http://d/eof").unwrap()).await.unwrap()
+    assertEq(sr2.text(1024).await.unwrap().asStr(), "until eof payload")
+    srv2.await
+
+    // 3. Truncated Fixed body surfaces UnexpectedEof.
+    let (c3, var s3) = io.duplex(256)
+    let srv3 = task.spawn(async {
+        var reqBuf = ByteBuffer.new()
+        loop {
+            let _ = s3.readBuf(&mut reqBuf).await.unwrap()
+            if let Some(_) = parseRequestHead(reqBuf.asSlice()).unwrap() {
+                break
+            }
+        }
+        s3.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort".asBytes()).await.unwrap()
+        s3.close().await.unwrap()
+    })
+    var sr3 = sendStreamingOver(c3, &Request.get("http://d/trunc").unwrap()).await.unwrap()
+    var buf3: [uint8; 64] = [0; 64]
+    let n3 = sr3.read(&mut buf3).await.unwrap()
+    assertEq(&buf3[..n3], "short".asBytes())
+    let eofErr = sr3.read(&mut buf3).await.unwrapErr()
+    assertEq(eofErr.kind(), io.ErrorKind.UnexpectedEof)
+    srv3.await
+}
+
+async func rangeAndStreamHandler(req: Request) -> Response {
+    if req.path() == "/redir" {
+        return Response.new(StatusCode.FOUND)
+            .withHeader("location", "/data")
+            .withHeader("x-repo-commit", "abc123")
+    }
+    if req.path() == "/data" {
+        let full = "0123456789abcdefghijklmnopqrstuvwxyz"
+        let bytes = full.asBytes()
+        if let Some(rangeVal) = req.header("range") {
+            if rangeVal == "bytes=10-" {
+                return Response.new(StatusCode.PARTIAL_CONTENT)
+                    .withHeader("content-range", format("bytes 10-{}/{}", bytes.len() - 1, bytes.len()).asStr())
+                    .withBody(Bytes.copyFromSlice(&bytes[10..]))
+            }
+        }
+        return Response.ok().withBody(Bytes.copyFromSlice(bytes))
+    }
+    Response.notFound()
+}
+
+@test
+async func redirectsNoneStreamingAndRangesOverTcp() {
+    let listener = TcpListener.bind("127.0.0.1:0").await.unwrap()
+    let addr = listener.localAddress().unwrap()
+    let base = format("http://{addr}")
+    let (stopTx, stopRx) = channel.bounded<()>(1)
+    let serverTask = task.spawn(async {
+        let stopFut = async { let _ = stopRx.recv().await }
+        let pinnedStop = Box.pin(stopFut)
+        serveWithShutdown(listener, rangeAndStreamHandler, pinnedStop).await.unwrap()
+    })
+
+    // 1. Redirects.None and withMaxRedirects(0) return the 302 directly.
+    let noRedir = Client.new().withRedirects(Redirects.None)
+    let headRes = noRedir.send(Request.head(format("{base}/redir").asStr()).unwrap()).await.unwrap()
+    assertEq(headRes.status(), StatusCode.FOUND)
+    assertEq(headRes.header("location"), Some("/data"))
+    assertEq(headRes.header("x-repo-commit"), Some("abc123"))
+
+    let zeroRedir = Client.new().withMaxRedirects(0)
+    let headRes2 = zeroRedir.send(Request.head(format("{base}/redir").asStr()).unwrap()).await.unwrap()
+    assertEq(headRes2.status(), StatusCode.FOUND)
+
+    // 2. Async streaming with Range resume.
+    let rangeReq = Request.get(format("{base}/data").asStr()).unwrap().withRangeFrom(10)
+    var streamRes = Client.new().sendStreaming(rangeReq).await.unwrap()
+    assertEq(streamRes.status(), StatusCode.PARTIAL_CONTENT)
+    assertEq(streamRes.contentLength(), Some(26))
+    let cr = streamRes.contentRange().unwrap()
+    assertEq(cr.start, Some(10))
+    assertEq(cr.end, Some(35))
+    assertEq(cr.total, Some(36))
+    var got: Vec<uint8> = Vec.new()
+    var buf: [uint8; 7] = [0; 7]
+    loop {
+        let n = streamRes.read(&mut buf).await.unwrap()
+        if n == 0 { break }
+        got.extendFromSlice(&buf[..n])
+    }
+    assertEq(got.asSlice(), "abcdefghijklmnopqrstuvwxyz".asBytes())
+
+    // 3. Blocking streaming + Redirects.None off-runtime.
+    let baseUrl = base.clone()
+    let blockingOut = task.spawnBlocking(func() -> string {
+        let c0 = Client.new().withRedirects(Redirects.None)
+        let r0 = c0.sendBlocking(Request.head(format("{baseUrl}/redir").asStr()).unwrap()).unwrap()
+        assertEq(r0.status(), StatusCode.FOUND)
+        assertEq(r0.header("location"), Some("/data"))
+
+        let c1 = Client.new()
+        var sr = c1.sendStreamingBlocking(Request.get(format("{baseUrl}/redir").asStr()).unwrap()).unwrap()
+        assertEq(sr.status(), StatusCode.OK)
+        assertEq(sr.contentLength(), Some(36))
+        var out: Vec<uint8> = Vec.new()
+        var b: [uint8; 8] = [0; 8]
+        loop {
+            let n = sr.readBlocking(&mut b).unwrap()
+            if n == 0 { break }
+            out.extendFromSlice(&b[..n])
+        }
+        String.fromUtf8(out).unwrap()
+    }).await
+    assertEq(blockingOut.asStr(), "0123456789abcdefghijklmnopqrstuvwxyz")
+
+    stopTx.send(()).await.unwrap()
+    serverTask.await
 }

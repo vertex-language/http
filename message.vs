@@ -74,6 +74,24 @@ implement Request {
         self
     }
 
+    /// Sets an HTTP byte `Range` header (RFC 9110 §14.1.2).
+    ///
+    /// With `end = Some(e)`, requests the inclusive byte range `bytes=start-e`.
+    /// With `end = None`, requests all bytes from `start` to the end (`bytes=start-`).
+    public func withRange(var self, start: uint64, end: Option<uint64>) -> Request {
+        let value = match end {
+            Some(e) => format("bytes={start}-{e}")
+            None => format("bytes={start}-")
+        }
+        self.headers.insert("range", value.asStr())
+        self
+    }
+
+    /// Sets an open-ended byte `Range` header (`bytes={start}-`) to resume from `start`.
+    public func withRangeFrom(var self, start: uint64) -> Request {
+        self.withRange(start, None)
+    }
+
     public func method(&self) -> &Method { &self.method }
     public func url(&self) -> &Url { &self.url }
     public func version(&self) -> Version { self.version }
@@ -82,6 +100,12 @@ implement Request {
     public func headers(&self) -> &HeaderMap { &self.headers }
     public func headersMut(&mut self) -> &mut HeaderMap { &mut self.headers }
     public func header(&self, name: &string) -> Option<&string> { self.headers.get(name) }
+    public func contentRange(&self) -> Option<ContentRange> {
+        match self.headers.get("content-range") {
+            Some(v) => ContentRange.parse(v)
+            None => None
+        }
+    }
     public func body(&self) -> &Bytes { &self.body }
 
     /// On a server, what the TLS handshake agreed (version, ALPN, the
@@ -207,6 +231,12 @@ implement Response {
     public func headers(&self) -> &HeaderMap { &self.headers }
     public func headersMut(&mut self) -> &mut HeaderMap { &mut self.headers }
     public func header(&self, name: &string) -> Option<&string> { self.headers.get(name) }
+    public func contentRange(&self) -> Option<ContentRange> {
+        match self.headers.get("content-range") {
+            Some(v) => ContentRange.parse(v)
+            None => None
+        }
+    }
     public func body(&self) -> &Bytes { &self.body }
     public func intoBody(self) -> Bytes { self.body }
 
@@ -216,4 +246,104 @@ implement Response {
             Err(_) => Err(Error.new(ErrorKind.InvalidUtf8, "response body is not valid UTF-8"))
         }
     }
+}
+
+/// Parsed HTTP `Content-Range` header (RFC 9110 §14.4).
+///
+/// - `bytes 100-199/1000` → `start: Some(100), end: Some(199), total: Some(1000)`
+/// - `bytes 100-199/*` → `start: Some(100), end: Some(199), total: None`
+/// - `bytes */1000` → `start: None, end: None, total: Some(1000)`
+@derive(Clone, Copy, PartialEq, Eq, Debug)
+public struct ContentRange {
+    public start: Option<uint64>
+    public end: Option<uint64>
+    public total: Option<uint64>
+}
+
+implement ContentRange {
+    /// Parses a `Content-Range` header value using the `bytes` unit.
+    public func parse(value: &string) -> Option<ContentRange> {
+        let trimmed = value.trim()
+        let Some(sp) = trimmed.find(" ") else {
+            return None
+        }
+        let unit = &trimmed[..sp]
+        if !eqIgnoreAsciiCase(unit, "bytes") {
+            return None
+        }
+        let rest = (&trimmed[sp + 1..]).trim()
+        let Some(slash) = rest.find("/") else {
+            return None
+        }
+        let rangePart = (&rest[..slash]).trim()
+        let totalPart = (&rest[slash + 1..]).trim()
+
+        let total: Option<uint64> = if totalPart == "*" {
+            None
+        } else {
+            match parseUint64Decimal(totalPart) {
+                Some(n) => Some(n)
+                None => return None
+            }
+        }
+
+        if rangePart == "*" {
+            // Unsatisfied range must include a complete-length.
+            if total.isNone() {
+                return None
+            }
+            return Some(ContentRange { start: None, end: None, total })
+        }
+
+        let Some(dash) = rangePart.find("-") else {
+            return None
+        }
+        let startStr = (&rangePart[..dash]).trim()
+        let endStr = (&rangePart[dash + 1..]).trim()
+        let Some(start) = parseUint64Decimal(startStr) else {
+            return None
+        }
+        let Some(end) = parseUint64Decimal(endStr) else {
+            return None
+        }
+        if start > end {
+            return None
+        }
+        if let Some(t) = total {
+            if end >= t {
+                return None
+            }
+        }
+        Some(ContentRange { start: Some(start), end: Some(end), total })
+    }
+
+    /// Number of bytes covered by this range, if both `start` and `end` are present.
+    public func len(&self) -> Option<uint64> {
+        match (self.start, self.end) {
+            (Some(s), Some(e)) => Some(e - s + 1)
+            _ => None
+        }
+    }
+}
+
+func parseUint64Decimal(s: &string) -> Option<uint64> {
+    let bytes = s.asBytes()
+    if bytes.isEmpty() {
+        return None
+    }
+    var n: uint64 = 0
+    var i: uint = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 48 || b > 57 {
+            return None
+        }
+        let d = (b - 48) as uint64
+        if n > (uint64.MAX - d) / 10 {
+            return None
+        }
+        n = n * 10 + d
+        i += 1
+    }
+    Some(n)
 }

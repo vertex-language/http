@@ -339,6 +339,7 @@ implement StatusCode {
     public const GONE: StatusCode = StatusCode { code: 410 }
     public const LENGTH_REQUIRED: StatusCode = StatusCode { code: 411 }
     public const PAYLOAD_TOO_LARGE: StatusCode = StatusCode { code: 413 }
+    public const RANGE_NOT_SATISFIABLE: StatusCode = StatusCode { code: 416 }
     public const UPGRADE_REQUIRED: StatusCode = StatusCode { code: 426 }
     public const TOO_MANY_REQUESTS: StatusCode = StatusCode { code: 429 }
     public const INTERNAL_SERVER_ERROR: StatusCode = StatusCode { code: 500 }
@@ -386,6 +387,7 @@ implement StatusCode {
             410 => "Gone"
             411 => "Length Required"
             413 => "Payload Too Large"
+            416 => "Range Not Satisfiable"
             426 => "Upgrade Required"
             429 => "Too Many Requests"
             500 => "Internal Server Error"
