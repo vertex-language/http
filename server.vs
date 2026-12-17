@@ -309,7 +309,7 @@ public async func serve<
     listeners.push(first)
     var i: uint = 1
     while i < numWorkers {
-        listeners.push(TcpListener.bindReusePortBlocking(boundAddr)?)
+        listeners.push(TcpListener.bindReusePort(boundAddr).await?)
         i += 1
     }
 
