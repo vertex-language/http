@@ -28,19 +28,21 @@ irm https://vertex-language.github.io/install.ps1 | iex
 Then add `http` to your module:
 
 ```bash
-vertex add http --git https://github.com/vertex-language/http
+vertex add http
 ```
 
 Or pin a specific tag:
 
 ```bash
-vertex add http --git https://github.com/vertex-language/http --tag v0.1.0
+vertex add http@v0.1.0
 ```
 
-Either writes this line to your `vs.mod`:
+Either adds an entry to your `vs.mod`:
 
-```
-require http git https://github.com/vertex-language/http
+```pkl
+deps {
+    http = "*"
+}
 ```
 
 ---
