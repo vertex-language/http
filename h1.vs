@@ -128,6 +128,171 @@ internal func findHeaderEnd(buf: &[uint8]) -> Option<uint> {
     None
 }
 
+/// `findHeaderEnd`, skipping the first `from` bytes, which were already
+/// searched: pass the length from the previous search to avoid scanning
+/// the head again after each partial read.
+internal func findHeaderEndFrom(buf: &[uint8], from: uint) -> Option<uint> {
+    let len = buf.len()
+    if len < 4 {
+        return None
+    }
+    // The terminator could straddle the old end, so back up 3 bytes.
+    var pos: uint = if from > 6 { from - 3 } else { 3 }
+    while pos < len {
+        let Some(idx) = findLfFast(buf, pos) else {
+            return None
+        }
+        if idx >= 3 && buf[idx - 1] == 13 && buf[idx - 2] == 10 && buf[idx - 3] == 13 {
+            return Some(idx + 1)
+        }
+        pos = idx + 1
+    }
+    None
+}
+
+/// A response head parsed in one pass by `parseResponseHeadBytes`.
+internal struct ParsedResponseHead {
+    internal head: ResponseHead
+    /// Whether the server allows the connection to be reused.
+    internal keepAlive: bool
+}
+
+/// One-pass HTTP/1.1 response head parser: header names and values point
+/// into `rawHead` instead of being copied. `rawHead` must end right after
+/// the terminating `\r\n\r\n`.
+internal func parseResponseHeadBytes(rawHead: Bytes, requestWasHead: bool) raises Error -> ParsedResponseHead {
+    let buf = rawHead.asSlice()
+    let headerEnd = buf.len()
+    if headerEnd > MAX_HEADER_BYTES {
+        raise Error.new(ErrorKind.BodyTooLarge, "HTTP response headers exceed maximum size")
+    }
+    let Some(lineEnd) = findCrlf(buf, 0) else {
+        raise Error.new(ErrorKind.InvalidHttp, "malformed status line")
+    }
+    // "HTTP/1.x SP DDD [SP reason]"
+    if lineEnd < 12 || buf[8] != 32
+        || buf[0] != 72 || buf[1] != 84 || buf[2] != 84 || buf[3] != 80
+        || buf[4] != 47 || buf[5] != 49 || buf[6] != 46
+    {
+        if !validateUtf8Fast(&buf[0..lineEnd]) {
+            raise Error.new(ErrorKind.InvalidHttp, "status line is not valid UTF-8")
+        }
+        let line = unsafe { fromUtf8Unchecked(&buf[0..lineEnd]) }
+        raise Error.fromString(ErrorKind.InvalidHttp, format("invalid status line `{line}`"))
+    }
+    let version = if buf[7] == 49 {
+        Version.Http11
+    } else if buf[7] == 48 {
+        Version.Http10
+    } else {
+        raise Error.new(ErrorKind.InvalidHttp, "unsupported HTTP version")
+    }
+    let d0 = buf[9]
+    let d1 = buf[10]
+    let d2 = buf[11]
+    if d0 < 48 || d0 > 57 || d1 < 48 || d1 > 57 || d2 < 48 || d2 > 57 || (lineEnd > 12 && buf[12] != 32) {
+        raise Error.new(ErrorKind.InvalidStatus, "invalid HTTP status")
+    }
+    let code = StatusCode.fromUint16(((d0 - 48) as uint16) * 100 + ((d1 - 48) as uint16) * 10 + ((d2 - 48) as uint16))?
+    if !validateHeaderValueFast(&buf[12..lineEnd]) {
+        raise Error.new(ErrorKind.InvalidHttp, "invalid reason phrase")
+    }
+
+    var headers = HeaderMap.new()
+    var hasTe = false
+    var hasChunked = false
+    var hasCl = false
+    var parsedCl: Option<uint64> = None
+    var connClose = false
+    var connKeepAlive = false
+
+    var pos = lineEnd + 2
+    let headersEnd = headerEnd - 2
+    while pos < headersEnd {
+        let Some(eol) = findCrlf(buf, pos) else {
+            raise Error.new(ErrorKind.InvalidHeader, "unterminated header line")
+        }
+        if eol == pos {
+            break
+        }
+        var colon = pos
+        var foundColon = false
+        while colon < eol {
+            if buf[colon] == 58 {
+                foundColon = true
+                break
+            }
+            colon += 1
+        }
+        if !foundColon {
+            raise Error.new(ErrorKind.InvalidHeader, "missing `:` in header")
+        }
+        let nameBytes = &buf[pos..colon]
+        if !isValidTokenBytes(nameBytes) {
+            raise Error.new(ErrorKind.InvalidHeader, "invalid header name")
+        }
+        var valStart = colon + 1
+        var valEnd = eol
+        while valStart < valEnd && (buf[valStart] == 32 || buf[valStart] == 9) {
+            valStart += 1
+        }
+        while valEnd > valStart && (buf[valEnd - 1] == 32 || buf[valEnd - 1] == 9) {
+            valEnd -= 1
+        }
+        let valBytes = &buf[valStart..valEnd]
+        if !validateHeaderValueFast(valBytes) {
+            raise Error.new(ErrorKind.InvalidHeader, "invalid characters in header value")
+        }
+        let kind = HeaderKind.fromBytes(nameBytes)
+        if kind == HeaderKind.Connection {
+            if containsIgnoreAsciiCaseBytes(valBytes, "close".asBytes()) {
+                connClose = true
+            }
+            if containsIgnoreAsciiCaseBytes(valBytes, "keep-alive".asBytes()) {
+                connKeepAlive = true
+            }
+        } else if kind == HeaderKind.TransferEncoding {
+            hasTe = true
+            if containsIgnoreAsciiCaseBytes(valBytes, "chunked".asBytes()) {
+                hasChunked = true
+            }
+        } else if kind == HeaderKind.ContentLength {
+            hasCl = true
+            parseContentLengthValue(valBytes, &mut parsedCl)?
+        }
+        headers.appendSpan(kind, pos as uint32, (colon - pos) as uint32, valStart as uint32, (valEnd - valStart) as uint32)
+        pos = eol + 2
+    }
+    headers.setRawHead(rawHead)
+
+    // RFC 9112 §6.3, as `determineBodyMode` does for responses.
+    let bodyMode = if requestWasHead || code.isInformational() || code == StatusCode.NO_CONTENT || code == StatusCode.NOT_MODIFIED {
+        BodyMode.Empty
+    } else if hasTe {
+        if hasCl {
+            raise Error.new(ErrorKind.InvalidHttp, "message contains both Transfer-Encoding and Content-Length")
+        }
+        if hasChunked { BodyMode.Chunked } else { BodyMode.UntilEof }
+    } else if hasCl {
+        let len = parsedCl.unwrapOr(0)
+        if len == 0 { BodyMode.Empty } else { BodyMode.Fixed(len) }
+    } else {
+        BodyMode.UntilEof
+    }
+    let keepAlive = if connClose {
+        false
+    } else {
+        match version {
+            Version.Http11 => true
+            Version.Http10 => connKeepAlive
+        }
+    }
+    ParsedResponseHead {
+        head: ResponseHead { version, status: code, headers, bodyMode },
+        keepAlive,
+    }
+}
+
 /// Checks whether a byte slice is pure ASCII (`< 128`) using 64-bit SWAR
 /// (8 bytes/iteration) and falls back to `fromUtf8` only if any high bit is set.
 func validateUtf8Fast(bytes: &[uint8]) -> bool {
@@ -645,13 +810,26 @@ func appendStatusLine(out: &mut ByteBuffer, version: Version, status: StatusCode
     out.extendFromSlice("\r\n".asBytes())
 }
 
+/// Bodies larger than this are sent with `writev` after the head instead of
+/// being copied into the head's buffer.
+internal const INLINE_REQUEST_BODY: uint = 4096
+
 /// Encodes an HTTP/1.1 request to a `ByteBuffer`.
 public func encodeRequest(req: &Request, keepAlive: bool) raises Error -> ByteBuffer {
     var out = ByteBuffer.withCapacity(256 + req.body.len())
-    let target = req.url.requestTarget()
+    let _ = encodeRequestInto(&mut out, req, keepAlive, true)?
+    out
+}
+
+/// Appends an encoded HTTP/1.1 request to `out`. With `inlineBody` false,
+/// a body over `INLINE_REQUEST_BODY` bytes is left out and this returns
+/// `true`: the caller sends `req.body` after `out`.
+internal func encodeRequestInto(out: &mut ByteBuffer, req: &Request, keepAlive: bool, inlineBody: bool) raises Error -> bool {
+    let separateBody = !inlineBody && req.body.len() > INLINE_REQUEST_BODY
+    out.reserve(if separateBody { 256 } else { 256 + req.body.len() })
     out.extendFromSlice(req.method.asStr().asBytes())
     out.push(32)
-    out.extendFromSlice(target.asBytes())
+    req.url.appendRequestTarget(out)
     out.push(32)
     out.extendFromSlice(req.version.asStr().asBytes())
     out.extendFromSlice("\r\n".asBytes())
@@ -671,13 +849,10 @@ public func encodeRequest(req: &Request, keepAlive: bool) raises Error -> ByteBu
         i += 1
     }
 
-    if !hasHost {
-        let host = req.url.hostHeader()
-        if !host.isEmpty() {
-            out.extendFromSlice("host: ".asBytes())
-            out.extendFromSlice(host.asBytes())
-            out.extendFromSlice("\r\n".asBytes())
-        }
+    if !hasHost && !req.url.host().isEmpty() {
+        out.extendFromSlice("host: ".asBytes())
+        req.url.appendHostHeader(out)
+        out.extendFromSlice("\r\n".asBytes())
     }
     if !hasConn {
         if keepAlive {
@@ -692,7 +867,7 @@ public func encodeRequest(req: &Request, keepAlive: bool) raises Error -> ByteBu
         || req.method == Method.Patch
     if hasBody && !hasCl && !hasTe {
         out.extendFromSlice("content-length: ".asBytes())
-        appendUint(&mut out, req.body.len())
+        appendUint(out, req.body.len())
         out.extendFromSlice("\r\n".asBytes())
     }
 
@@ -713,10 +888,13 @@ public func encodeRequest(req: &Request, keepAlive: bool) raises Error -> ByteBu
         i += 1
     }
     out.extendFromSlice("\r\n".asBytes())
+    if separateBody {
+        return true
+    }
     if !req.body.isEmpty() {
         out.extendFromSlice(req.body.asSlice())
     }
-    out
+    false
 }
 
 /// Appends an encoded HTTP/1.1 response directly into `out` with zero heap
@@ -832,6 +1010,64 @@ enum ChunkState {
     Done
 }
 
+/// The longest chunk size line (size and extensions) accepted.
+const MAX_CHUNK_LINE: uint = 4096
+
+/// Where a `ChunkDecoder` stands after `ChunkDecoder.frame`.
+@derive(Clone, Copy, PartialEq, Eq, Debug)
+internal enum ChunkStep {
+    /// More input is needed to get past the framing.
+    NeedMore
+    /// The next this many bytes (at least 1) are chunk data. They may be
+    /// taken from the input or read straight from the connection; report
+    /// how many with `ChunkDecoder.took`.
+    Data(uint)
+    /// The last chunk and the trailers have been read.
+    Done
+}
+
+/// The value of an ASCII hex digit, or 255.
+func hexValue(b: uint8) -> uint8 {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    255
+}
+
+/// Parses a chunk size line (without its CRLF): hex digits, optional
+/// whitespace, then optional `;extensions`. Refuses sizes over 60 bits,
+/// so adding them can't overflow.
+func parseChunkSize(line: &[uint8]) raises Error -> uint64 {
+    let len = line.len()
+    var i: uint = 0
+    while i < len && (line[i] == 32 || line[i] == 9) {
+        i += 1
+    }
+    let digitsStart = i
+    var size: uint64 = 0
+    while i < len {
+        let v = hexValue(line[i])
+        if v == 255 {
+            break
+        }
+        if size > (uint64.MAX >> 4) {
+            raise Error.new(ErrorKind.InvalidHttp, "chunk size too large")
+        }
+        size = (size << 4) | (v as uint64)
+        i += 1
+    }
+    if i == digitsStart {
+        raise Error.new(ErrorKind.InvalidHttp, "invalid chunk size")
+    }
+    while i < len && (line[i] == 32 || line[i] == 9) {
+        i += 1
+    }
+    if i < len && line[i] != 59 { // ';'
+        raise Error.new(ErrorKind.InvalidHttp, "invalid chunk size")
+    }
+    size
+}
+
 /// Incremental sans-I/O decoder for HTTP/1.1 `Transfer-Encoding: chunked`.
 public struct ChunkDecoder {
     state: ChunkState
@@ -844,62 +1080,38 @@ implement ChunkDecoder {
         ChunkDecoder { state: ChunkState.SizeLine, decoded: 0, maxBytes }
     }
 
-    /// Consumes available chunked bytes from `input`, appending decoded payload
-    /// bytes into `output`. Returns `true` once the terminating `0\r\n`
-    /// and trailers have been fully consumed, or `false` when more input
-    /// bytes are needed.
-    public func decode(&mut self, input: &mut ByteBuffer, output: &mut ByteBuffer) raises Error -> bool {
+    /// Consumes framing (size lines, the CRLF after each chunk, trailers)
+    /// from the front of `input` until it reaches chunk data, runs out of
+    /// input, or reaches the end of the body. It never consumes chunk data.
+    internal func frame(&mut self, input: &mut ByteBuffer) raises Error -> ChunkStep {
         loop {
             match self.state {
                 ChunkState.SizeLine => {
-                    let Some(eol) = findCrlf(input.asSlice(), 0) else {
-                        if input.len() > 4096 {
+                    let avail = input.asSlice()
+                    let scan = if avail.len() > MAX_CHUNK_LINE + 2 { &avail[0..MAX_CHUNK_LINE + 2] } else { avail }
+                    let Some(eol) = findCrlf(scan, 0) else {
+                        if avail.len() > MAX_CHUNK_LINE {
                             raise Error.new(ErrorKind.InvalidHttp, "chunk size line too long")
                         }
-                        return false
+                        return ChunkStep.NeedMore
                     }
-                    let line = try {
-                        fromUtf8(&input.asSlice()[0..eol])?
-                    } except {
-                        raise Error.new(ErrorKind.InvalidHttp, "chunk size line is not valid UTF-8")
-                    }
-                    let hexPart = match line.find(";") {
-                        Some(semi) => (&line[..semi]).trim()
-                        None => line.trim()
-                    }
-                    let size = try {
-                        uint64.fromStrRadix(hexPart, 16)?
-                    } except {
-                        raise Error.fromString(ErrorKind.InvalidHttp, format("invalid chunk size `{hexPart}`"))
-                    }
+                    let size = parseChunkSize(&avail[0..eol])?
                     input.advance(eol + 2)
                     if size == 0 {
                         self.state = ChunkState.Trailers
                     } else {
-                        if self.decoded + size > self.maxBytes {
+                        // `decoded <= maxBytes` always holds, so this can't wrap.
+                        if size > self.maxBytes - self.decoded {
                             raise Error.new(ErrorKind.BodyTooLarge, "chunked body exceeds maximum size")
                         }
                         self.decoded += size
                         self.state = ChunkState.Data(size as uint)
                     }
                 }
-                ChunkState.Data(rem) => {
-                    if input.isEmpty() {
-                        return false
-                    }
-                    let take = if input.len() < rem { input.len() } else { rem }
-                    output.extendFromSlice(&input.asSlice()[0..take])
-                    input.advance(take)
-                    if take == rem {
-                        self.state = ChunkState.DataCrlf
-                    } else {
-                        self.state = ChunkState.Data(rem - take)
-                        return false
-                    }
-                }
+                ChunkState.Data(rem) => return ChunkStep.Data(rem)
                 ChunkState.DataCrlf => {
                     if input.len() < 2 {
-                        return false
+                        return ChunkStep.NeedMore
                     }
                     if input[0] != 13 || input[1] != 10 {
                         raise Error.new(ErrorKind.InvalidHttp, "expected CRLF after chunk data")
@@ -909,15 +1121,63 @@ implement ChunkDecoder {
                 }
                 ChunkState.Trailers => {
                     let Some(eol) = findCrlf(input.asSlice(), 0) else {
-                        return false
+                        if input.len() > MAX_HEADER_BYTES {
+                            raise Error.new(ErrorKind.InvalidHttp, "chunked trailers too long")
+                        }
+                        return ChunkStep.NeedMore
                     }
                     input.advance(eol + 2)
                     if eol == 0 {
                         self.state = ChunkState.Done
-                        return true
+                        return ChunkStep.Done
                     }
                 }
-                ChunkState.Done => return true
+                ChunkState.Done => return ChunkStep.Done
+            }
+        }
+    }
+
+    /// Records that `n` bytes of the current chunk's data (at most what
+    /// `frame` last reported) were taken.
+    internal func took(&mut self, n: uint) {
+        match self.state {
+            ChunkState.Data(rem) => {
+                if n >= rem {
+                    self.state = ChunkState.DataCrlf
+                } else {
+                    self.state = ChunkState.Data(rem - n)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the terminating chunk and trailers have been read.
+    internal func isDone(&self) -> bool {
+        match self.state {
+            ChunkState.Done => true
+            _ => false
+        }
+    }
+
+    /// Consumes available chunked bytes from `input`, appending decoded payload
+    /// bytes into `output`. Returns `true` once the terminating `0\r\n`
+    /// and trailers have been fully consumed, or `false` when more input
+    /// bytes are needed.
+    public func decode(&mut self, input: &mut ByteBuffer, output: &mut ByteBuffer) raises Error -> bool {
+        loop {
+            match self.frame(input)? {
+                ChunkStep.NeedMore => return false
+                ChunkStep.Done => return true
+                ChunkStep.Data(rem) => {
+                    if input.isEmpty() {
+                        return false
+                    }
+                    let take = if input.len() < rem { input.len() } else { rem }
+                    output.extendFromSlice(&input.asSlice()[0..take])
+                    input.advance(take)
+                    self.took(take)
+                }
             }
         }
     }

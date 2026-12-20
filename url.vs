@@ -10,7 +10,7 @@
 package http
 
 import { fromUtf8Unchecked } from "str"
-import { Bytes } from "bytes"
+import { Bytes, ByteBuffer } from "bytes"
 import { Debug, Display, Formatter, Error as FmtError } from "fmt"
 import { Url as WebUrl, ParseError as UrlParseError, IntoUrl } from "url"
 
@@ -233,6 +233,32 @@ implement Url {
         match self.port {
             Some(p) if p != defaultPort => format("{formattedHost}:{p}")
             _ => formattedHost
+        }
+    }
+
+    /// Appends `hostHeader()` to `out` without allocating.
+    internal func appendHostHeader(&self, out: &mut ByteBuffer) {
+        let host = self.host.asStr()
+        let bracket = host.contains(":") && !host.startsWith("[")
+        if bracket { out.push(91) }
+        out.extendFromSlice(host.asBytes())
+        if bracket { out.push(93) }
+        let defaultPort: uint16 = if self.scheme.asStr() == "https" { 443 } else { 80 }
+        match self.port {
+            Some(p) if p != defaultPort => {
+                out.push(58)
+                appendUint(out, p as uint)
+            }
+            _ => {}
+        }
+    }
+
+    /// Appends `requestTarget()` to `out` without allocating.
+    internal func appendRequestTarget(&self, out: &mut ByteBuffer) {
+        out.extendFromSlice(self.path.asStr().asBytes())
+        if let Some(q) = &self.query {
+            out.push(63)
+            out.extendFromSlice(q.asStr().asBytes())
         }
     }
 

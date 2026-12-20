@@ -10,7 +10,7 @@ import {
 } from "http"
 import { Bytes, ByteBuffer } from "bytes"
 import { Reader, Writer, BlockingReader } from "io"
-import { TcpListener } from "net"
+import { TcpListener, TcpStream } from "net"
 import { Duration } from "time"
 import "io"
 import "future"
@@ -21,6 +21,8 @@ import tls from "tls"
 import { Url as WebUrl } from "url"
 import testing from "tls/testing"
 import x509 from "crypto/x509"
+import { Arc } from "sync"
+import { AtomicUint, Ordering } from "sync/atomic"
 
 // --- 1. Sans-I/O unit tests ---
 
@@ -804,4 +806,163 @@ async func redirectsNoneStreamingAndRangesOverTcp() {
 
     stopTx.send(()).await.unwrap()
     serverTask.await
+}
+
+// --- Client fixes and the connection pool, against a raw TCP server ---
+
+/// Index just past the first `\r\n\r\n` in `buf`.
+func headEnd(buf: &[uint8]) -> Option<uint> {
+    var i: uint = 0
+    while i + 4 <= buf.len() {
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return Some(i + 4)
+        }
+        i += 1
+    }
+    None
+}
+
+/// Answers every request on `stream` with `response` (requests have no
+/// body), until the client closes. A request for `/close` gets the reply
+/// and then the connection is closed.
+async func rawConnection(var stream: TcpStream, response: Vec<uint8>) {
+    var pending: Vec<uint8> = Vec.new()
+    var buf: [uint8; 4096] = [0; 4096]
+    loop {
+        match headEnd(pending.asSlice()) {
+            Some(end) => {
+                let closeAfter = String.fromUtf8(pending[0..end].toVec()).unwrap().contains("/close")
+                if stream.writeAll(response.asSlice()).await.isErr() {
+                    return
+                }
+                if closeAfter {
+                    return
+                }
+                pending.drain(0..end)
+            }
+            None => {
+                let n = match stream.read(&mut buf).await {
+                    Ok(n) => n
+                    Err(_) => return
+                }
+                if n == 0 {
+                    return
+                }
+                pending.extendFromSlice(&buf[0..n])
+            }
+        }
+    }
+}
+
+/// Accepts `connections` connections, counting them in `accepted`.
+async func rawServer(listener: TcpListener, connections: uint, accepted: Arc<AtomicUint>, response: Vec<uint8>) {
+    var i: uint = 0
+    while i < connections {
+        let (stream, _) = listener.accept().await.unwrap()
+        accepted.fetchAdd(1, Ordering.SeqCst)
+        let r = response.clone()
+        task.spawn(rawConnection(stream, r))
+        i += 1
+    }
+}
+
+@test
+async func interimResponsesAreSkipped() {
+    let listener = TcpListener.bind("127.0.0.1:0").await.unwrap()
+    let base = format("http://{}", listener.localAddress().unwrap())
+    let accepted = Arc.new(AtomicUint.new(0))
+    let wire = "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Final: yes\r\n\r\nok"
+    let server = task.spawn(rawServer(listener, 2, accepted.clone(), wire.asBytes().toVec()))
+
+    let client = Client.new()
+    let res = client.get(&format("{base}/a")).await.unwrap()
+    assertEq(res.status(), StatusCode.OK)
+    assertEq(res.header("x-final"), Some("yes"))
+    assertEq(res.header("link"), None)
+    assertEq(res.body().asSlice(), "ok".asBytes())
+    // Again on the same connection: nothing of the interim replies is left over.
+    let again = client.get(&format("{base}/b")).await.unwrap()
+    assertEq(again.body().asSlice(), "ok".asBytes())
+
+    // The blocking client skips them too.
+    let url = format("{base}/c")
+    let body = task.spawnBlocking(func() -> Vec<uint8> {
+        let r = Client.new().getBlocking(&url).unwrap()
+        assertEq(r.status(), StatusCode.OK)
+        r.body().asSlice().toVec()
+    }).await
+    assertEq(body.asSlice(), "ok".asBytes())
+    server.await
+    assertEq(accepted.load(Ordering.SeqCst), 2)
+}
+
+@test
+async func hugeChunkSizesAreRefused() {
+    // Sans-I/O: sizes past 64 bits, and ones that overflow when shifted.
+    let sizes = ["10000000000000000", "ffffffffffffffffff", "fffffffffffffffff0"]
+    for size in sizes.iter() {
+        var dec = ChunkDecoder.new(1 << 40)
+        var input = ByteBuffer.new()
+        input.extendFromSlice(format("{size}\r\nabc\r\n0\r\n\r\n").asBytes())
+        var out = ByteBuffer.new()
+        assert(dec.decode(&mut input, &mut out).isErr())
+    }
+
+    // Over TCP: the client fails instead of reading a wrapped-around size.
+    let listener = TcpListener.bind("127.0.0.1:0").await.unwrap()
+    let base = format("http://{}", listener.localAddress().unwrap())
+    let accepted = Arc.new(AtomicUint.new(0))
+    let wire = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000001\r\nabc\r\n0\r\n\r\n"
+    let server = task.spawn(rawServer(listener, 2, accepted.clone(), wire.asBytes().toVec()))
+    let client = Client.new()
+    assert(client.get(&format("{base}/a")).await.isErr())
+    var streaming = client.sendStreaming(Request.get(format("{base}/b").asStr()).unwrap()).await.unwrap()
+    var buf: [uint8; 64] = [0; 64]
+    assert(streaming.read(&mut buf).await.isErr())
+    server.await
+}
+
+@test
+async func poolReusesAndRetiresConnections() {
+    let listener = TcpListener.bind("127.0.0.1:0").await.unwrap()
+    let base = format("http://{}", listener.localAddress().unwrap())
+    let accepted = Arc.new(AtomicUint.new(0))
+    let wire = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+    // 1 pooled + 3 unpooled + 1 after closeIdle + 2 around a closed connection.
+    let server = task.spawn(rawServer(listener, 7, accepted.clone(), wire.asBytes().toVec()))
+
+    // Sequential requests share one connection.
+    let pooled = Client.new()
+    var i: uint = 0
+    while i < 5 {
+        let r = pooled.get(&format("{base}/x")).await.unwrap()
+        assertEq(r.body().asSlice(), "hello".asBytes())
+        i += 1
+    }
+    assertEq(accepted.load(Ordering.SeqCst), 1)
+
+    // Without the pool, every request connects.
+    let unpooled = Client.new().withPool(false)
+    i = 0
+    while i < 3 {
+        let _ = unpooled.get(&format("{base}/x")).await.unwrap()
+        i += 1
+    }
+    assertEq(accepted.load(Ordering.SeqCst), 4)
+
+    // closeIdle drops the idle connection, so the next request connects.
+    pooled.closeIdle()
+    let _ = pooled.get(&format("{base}/x")).await.unwrap()
+    assertEq(accepted.load(Ordering.SeqCst), 5)
+
+    // A connection the server closed is not reused (a fresh client, so the
+    // one above stays idle): the first request's connection is closed
+    // after its reply, and the second request gets a new one.
+    let fresh = Client.new()
+    let closed = fresh.get(&format("{base}/close")).await.unwrap()
+    assertEq(closed.body().asSlice(), "hello".asBytes())
+    let after = fresh.get(&format("{base}/x")).await.unwrap()
+    assertEq(after.body().asSlice(), "hello".asBytes())
+    assertEq(accepted.load(Ordering.SeqCst), 7)
+    server.await
 }

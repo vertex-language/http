@@ -4,13 +4,13 @@ version = 2
 packages {
     ["crypto"] {
         version = "0.1.0"
-        source = "gh:vertex-language/crypto#ada1041eefb837e70a9c9482717b8d9603654601"
-        checksum = "sha256:fd1edd69cae8a8f3463fc8585eafbce9aa47624110e34732e86c3d3ade93627f"
+        source = "gh:vertex-language/crypto#8d39e40689c99e3f63ddd006fde9756800e49297"
+        checksum = "sha256:386585ac029c379889d79625f6c53a27a3bc7e474eaa7804f74a00e77b3b5274"
     }
     ["tls"] {
         version = "0.1.0"
-        source = "gh:vertex-language/tls#ae7852e5b706fe690f94a58e01258d043941d944"
-        checksum = "sha256:04a11a44d15f494fd7293bc883f1ca3a405b2563b9f14106ff7b51d201c356e0"
+        source = "gh:vertex-language/tls#f5dd3e326adcac8d1321dc33e388f30b28b76f70"
+        checksum = "sha256:5d9d30e44ee87300da876b4da9519009e235b7deaad9a130ce5b4da88cacb55e"
         deps { "crypto" }
     }
     ["url"] {

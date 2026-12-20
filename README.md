@@ -112,3 +112,25 @@ vertex run ./examples/https        # an HTTPS server and client in one program
 ```bash
 vertex test
 ```
+
+## Benchmarks
+
+Everything runs on localhost against a Go server, so no network is needed.
+Start the server in one terminal (it writes a throwaway CA to `-ca`):
+
+```bash
+cd benches/server && go run . -ca /tmp/vertex-bench-ca.pem
+```
+
+Then, in another, run the Vertex client, curl and Go's client over the same
+workloads:
+
+```bash
+vertex run --release ./benches/httpbench          # all workloads
+vertex run --release ./benches/httpbench -- https # only names containing "https"
+sh benches/curl.sh
+cd benches/server && go run . -client -ca /tmp/vertex-bench-ca.pem
+```
+
+`FRESH_COUNT` sets how many new HTTPS connections the fresh-connection
+workloads open (500 by default).
