@@ -2,7 +2,7 @@
 
 package http
 
-import { Debug, Display, Formatter, Result as FmtResult } from "fmt"
+import { Debug, Display, Formatter, Error as FmtError } from "fmt"
 import { Error as CoreError } from "error"
 import { Error as IoError } from "io"
 import tls from "tls"
@@ -79,17 +79,17 @@ implement From<tls.Error> for Error {
 }
 
 implement Display for Error {
-    func fmt(&self, f: &mut Formatter) -> FmtResult {
-        f.writeStr(self.message.asStr())
+    func fmt(&self, f: &mut Formatter) raises FmtError {
+        f.writeStr(self.message.asStr())?
     }
 }
 
 implement Debug for Error {
-    func fmt(&self, f: &mut Formatter) -> FmtResult {
+    func fmt(&self, f: &mut Formatter) raises FmtError {
         f.debugStruct("Error")
             .field("kind", &self.kind)
             .field("message", &self.message)
-            .finish()
+            .finish()?
     }
 }
 

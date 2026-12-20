@@ -18,11 +18,11 @@
 package http
 
 /// Performs an async HTTP GET request using a default `Client`.
-public async func get(url: &string) -> HttpResult<Response> {
-    Client.new().get(url).await
+public async func get(url: &string) raises Error -> Response {
+    Client.new().get(url).await?
 }
 
 /// Performs a blocking HTTP GET request without requiring an async runtime.
-public func getBlocking(url: &string) -> HttpResult<Response> {
-    Client.new().getBlocking(url)
+public func getBlocking(url: &string) raises Error -> Response {
+    Client.new().getBlocking(url)?
 }

@@ -34,8 +34,8 @@ async func hello(req: Request) -> Response {
     Response.fromText(format("hello {}", req.path()))
 }
 
-async func main() -> Result<(), http.Error> {
-    http.serve(":8080", hello).await
+async func main() raises http.Error {
+    http.serve(":8080", hello).await?
 }
 ```
 
@@ -59,7 +59,7 @@ import { Client, Request } from "http"
 import { Bytes } from "bytes"
 import { Duration } from "time"
 
-async func main() -> Result<(), http.Error> {
+async func main() raises http.Error {
     let res = http.get("https://example.com/").await?
     println("{} -> {} bytes", res.status(), res.body().len())
 
@@ -72,7 +72,6 @@ async func main() -> Result<(), http.Error> {
         .withBody(Bytes.from("hello from vertex"))
     let echoed = client.send(req).await?
     println("echoed: {}", echoed.text()?)
-    Ok(())
 }
 ```
 
@@ -92,9 +91,9 @@ async func hello(req: http.Request) -> http.Response {
     http.Response.fromText(format("hello over {version}"))
 }
 
-async func main() -> Result<(), http.Error> {
+async func main() raises http.Error {
     let identity = tls.Identity.fromPemFiles("fullchain.pem", "privkey.pem")?
-    http.serveTls("0.0.0.0:443", tls.ServerConfig.new(identity), hello).await
+    http.serveTls("0.0.0.0:443", tls.ServerConfig.new(identity), hello).await?
 }
 ```
 

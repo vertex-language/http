@@ -11,7 +11,7 @@ package http
 
 import { fromUtf8Unchecked } from "str"
 import { Bytes } from "bytes"
-import { Debug, Display, Formatter, Result as FmtResult } from "fmt"
+import { Debug, Display, Formatter, Error as FmtError } from "fmt"
 import { Url as WebUrl, ParseError as UrlParseError, IntoUrl } from "url"
 
 /// A parsed HTTP/HTTPS URL (or origin-form request target on the server side).
@@ -30,24 +30,24 @@ implement Url {
     /// handled as browsers handle them, and the fragment is dropped. A URL
     /// with a username or password is refused, as `fetch` refuses it: put
     /// credentials in an `authorization` header.
-    public func parse(raw: &string) -> HttpResult<Url> {
-        match WebUrl.parse(raw) {
-            Ok(u) => Url.fromUrl(&u)
-            Err(e) => Err(Error.fromString(ErrorKind.InvalidUrl, format("invalid URL `{raw}`: {e}")))
+    public func parse(raw: &string) raises Error -> Url {
+        let parsed = try { WebUrl.parse(raw)? } except e {
+            raise Error.fromString(ErrorKind.InvalidUrl, format("invalid URL `{raw}`: {e}"))
         }
+        Url.fromUrl(&parsed)?
     }
 
     /// The request URL for a parsed `url.Url`: `http` or `https` only.
-    public func fromUrl(u: &WebUrl) -> HttpResult<Url> {
+    public func fromUrl(u: &WebUrl) raises Error -> Url {
         let scheme = u.scheme()
         if scheme != "http" && scheme != "https" {
-            return Err(Error.fromString(ErrorKind.UnsupportedScheme, format("unsupported URL scheme `{scheme}`")))
+            raise Error.fromString(ErrorKind.UnsupportedScheme, format("unsupported URL scheme `{scheme}`"))
         }
         if !u.username().isEmpty() || u.password().isSome() {
-            return Err(Error.new(ErrorKind.InvalidUrl, "a URL with a username or password isn't sent; use an authorization header"))
+            raise Error.new(ErrorKind.InvalidUrl, "a URL with a username or password isn't sent; use an authorization header")
         }
         let Some(hostText) = u.hostStr() else {
-            return Err(Error.fromString(ErrorKind.InvalidUrl, format("no host in URL `{u}`")))
+            raise Error.fromString(ErrorKind.InvalidUrl, format("no host in URL `{u}`"))
         }
         // `http` keeps IPv6 hosts bare and adds brackets when writing.
         let host = match hostText.stripPrefix("[") {
@@ -58,48 +58,49 @@ implement Url {
             Some(q) => Some(SmallStr.fromStr(q))
             None => None
         }
-        Ok(Url {
+        Url {
             scheme: SmallStr.fromStr(scheme),
             host: SmallStr.fromStr(host),
             port: u.port(),
             path: SmallStr.fromStr(u.path()),
             query,
-        })
+        }
     }
 
     /// This URL as a `url.Url`. Fails only for a server-side target that
     /// came without a `Host` header.
-    public func toUrl(&self) -> HttpResult<WebUrl> {
+    public func toUrl(&self) raises Error -> WebUrl {
         if self.host.isEmpty() {
-            return Err(Error.new(ErrorKind.InvalidUrl, "a request target without a host isn't an absolute URL"))
+            raise Error.new(ErrorKind.InvalidUrl, "a request target without a host isn't an absolute URL")
         }
-        match WebUrl.parse(format("{self}").asStr()) {
-            Ok(u) => Ok(u)
-            Err(e) => Err(Error.fromString(ErrorKind.InvalidUrl, format("invalid URL `{self}`: {e}")))
+        try {
+            WebUrl.parse(format("{self}").asStr())?
+        } except e {
+            raise Error.fromString(ErrorKind.InvalidUrl, format("invalid URL `{self}`: {e}"))
         }
     }
 
     /// Parses an origin-form request target such as `/items?limit=10` (used by
     /// the HTTP server).
-    public func fromTarget(target: &string, hostHeader: Option<&string>) -> HttpResult<Url> {
+    public func fromTarget(target: &string, hostHeader: Option<&string>) raises Error -> Url {
         if target.startsWith("http://") || target.startsWith("https://") {
-            return Url.parse(target)
+            return Url.parse(target)?
         }
         if target.isEmpty() || (target.asBytes()[0] != 47 && target != "*") {
-            return Err(Error.fromString(ErrorKind.InvalidHttp, format("invalid request target `{target}`")))
+            raise Error.fromString(ErrorKind.InvalidHttp, format("invalid request target `{target}`"))
         }
         let (path, query) = splitPathQuery(target)
         let (host, port) = match hostHeader {
             Some(h) if !h.trim().isEmpty() => parseAuthority(h.trim(), h)?
             _ => (SmallStr.empty(), None)
         }
-        Ok(Url {
+        Url {
             scheme: SmallStr.fromStr("http"),
             host,
             port,
             path,
             query,
-        })
+        }
     }
 
     /// Zero-allocation server-side target parser operating directly on byte
@@ -109,11 +110,11 @@ implement Url {
         targetStart: uint,
         targetEnd: uint,
         hostSpan: Option<(uint, uint)>,
-    ) -> HttpResult<Url> {
+    ) raises Error -> Url {
         let raw = rawHead.asSlice()
         let tLen = targetEnd - targetStart
         if tLen == 0 {
-            return Err(Error.new(ErrorKind.InvalidHttp, "empty request target"))
+            raise Error.new(ErrorKind.InvalidHttp, "empty request target")
         }
         // Absolute-form target (`http://...` or `https://...`).
         let first = raw[targetStart]
@@ -123,9 +124,9 @@ implement Url {
             } else {
                 let targetStr = unsafe { fromUtf8Unchecked(&raw[targetStart..targetEnd]) }
                 if targetStr.startsWith("http://") || targetStr.startsWith("https://") {
-                    return Url.parse(targetStr)
+                    return Url.parse(targetStr)?
                 }
-                return Err(Error.fromString(ErrorKind.InvalidHttp, format("invalid request target `{targetStr}`")))
+                raise Error.fromString(ErrorKind.InvalidHttp, format("invalid request target `{targetStr}`"))
             }
         }
 
@@ -171,7 +172,7 @@ implement Url {
                         Some(c) => {
                             if c == hs {
                                 let hStr = unsafe { fromUtf8Unchecked(&raw[hs..he]) }
-                                return Err(Error.fromString(ErrorKind.InvalidUrl, format("empty host in `{hStr}`")))
+                                raise Error.fromString(ErrorKind.InvalidUrl, format("empty host in `{hStr}`"))
                             }
                             let p = parsePortBytes(&raw[(c + 1)..he])?
                             (SmallStr.fromValidatedBytes(rawHead, hs, c), Some(p))
@@ -183,13 +184,13 @@ implement Url {
             _ => (SmallStr.empty(), None)
         }
 
-        Ok(Url {
+        Url {
             scheme: SmallStr.fromStr("http"),
             host,
             port,
             path,
             query,
-        })
+        }
     }
 
     public func scheme(&self) -> &string { self.scheme.asStr() }
@@ -245,52 +246,49 @@ implement Url {
 
     /// Resolves a redirect `Location` (absolute or relative) against this
     /// URL, as a browser resolves a link on the page at this URL.
-    public func resolve(&self, location: &string) -> HttpResult<Url> {
+    public func resolve(&self, location: &string) raises Error -> Url {
         let base = self.toUrl()?
-        match base.resolve(location.trim()) {
-            Ok(u) => Url.fromUrl(&u)
-            Err(e) => Err(Error.fromString(ErrorKind.InvalidUrl, format("invalid redirect location `{location}`: {e}")))
+        let target = try { base.resolve(location.trim())? } except e {
+            raise Error.fromString(ErrorKind.InvalidUrl, format("invalid redirect location `{location}`: {e}"))
         }
+        Url.fromUrl(&target)?
     }
 }
 
 /// Converts any `url.IntoUrl` (a `&string`, a `string`, a `url.Url`) into
 /// the request URL, for `Request.get` and the other constructors.
-internal func intoRequestUrl<U: IntoUrl>(target: U) -> HttpResult<Url> {
-    match target.intoUrl() {
-        Ok(u) => Url.fromUrl(&u)
-        Err(e) => Err(Error.fromString(ErrorKind.InvalidUrl, format("invalid URL: {e}")))
-    }
+internal func intoRequestUrl<U: IntoUrl>(target: U) raises Error -> Url {
+    Url.fromUrl(&target.intoUrl()?)?
 }
 
 implement Display for Url {
-    func fmt(&self, f: &mut Formatter) -> FmtResult {
+    func fmt(&self, f: &mut Formatter) raises FmtError {
         if self.host.isEmpty() {
-            f.writeStr(self.requestTarget().asStr())
+            f.writeStr(self.requestTarget().asStr())?
         } else {
-            f.writeStr(format("{}://{}{}", self.scheme, self.hostHeader(), self.requestTarget()).asStr())
+            f.writeStr(format("{}://{}{}", self.scheme, self.hostHeader(), self.requestTarget()).asStr())?
         }
     }
 }
 
-func parsePortBytes(b: &[uint8]) -> HttpResult<uint16> {
+func parsePortBytes(b: &[uint8]) raises Error -> uint16 {
     if b.isEmpty() || b.len() > 5 {
-        return Err(Error.new(ErrorKind.InvalidUrl, "invalid port in Host header"))
+        raise Error.new(ErrorKind.InvalidUrl, "invalid port in Host header")
     }
     var val: uint32 = 0
     var i: uint = 0
     while i < b.len() {
         let d = b[i]
         if d < 48 || d > 57 {
-            return Err(Error.new(ErrorKind.InvalidUrl, "invalid port in Host header"))
+            raise Error.new(ErrorKind.InvalidUrl, "invalid port in Host header")
         }
         val = val * 10 + ((d - 48) as uint32)
         i += 1
     }
     if val > 65535 {
-        return Err(Error.new(ErrorKind.InvalidUrl, "port out of range in Host header"))
+        raise Error.new(ErrorKind.InvalidUrl, "port out of range in Host header")
     }
-    Ok(val as uint16)
+    val as uint16
 }
 
 func splitPathQuery(tail: &string) -> (SmallStr, Option<SmallStr>) {
@@ -308,22 +306,23 @@ func splitPathQuery(tail: &string) -> (SmallStr, Option<SmallStr>) {
     }
 }
 
-func parseAuthority(auth: &string, raw: &string) -> HttpResult<(SmallStr, Option<uint16>)> {
+func parseAuthority(auth: &string, raw: &string) raises Error -> (SmallStr, Option<uint16>) {
     if auth.startsWith("[") {
         let Some(endBracket) = auth.find("]") else {
-            return Err(Error.fromString(ErrorKind.InvalidUrl, format("unclosed IPv6 literal in `{raw}`")))
+            raise Error.fromString(ErrorKind.InvalidUrl, format("unclosed IPv6 literal in `{raw}`"))
         }
         let host = SmallStr.fromStr(&auth[1..endBracket])
         let rest = &auth[endBracket + 1..]
         if rest.isEmpty() {
-            return Ok((host, None))
+            return (host, None)
         }
         let Some(portStr) = rest.stripPrefix(":") else {
-            return Err(Error.fromString(ErrorKind.InvalidUrl, format("invalid port in `{raw}`")))
+            raise Error.fromString(ErrorKind.InvalidUrl, format("invalid port in `{raw}`"))
         }
-        match portStr.parse<uint16>() {
-            Ok(p) => Ok((host, Some(p)))
-            Err(_) => Err(Error.fromString(ErrorKind.InvalidUrl, format("invalid port `{portStr}` in `{raw}`")))
+        try {
+            (host, Some(portStr.parse<uint16>()?))
+        } except {
+            raise Error.fromString(ErrorKind.InvalidUrl, format("invalid port `{portStr}` in `{raw}`"))
         }
     } else {
         match auth.rfind(":") {
@@ -331,14 +330,15 @@ func parseAuthority(auth: &string, raw: &string) -> HttpResult<(SmallStr, Option
                 let host = SmallStr.fromStr(&auth[..colon])
                 let portStr = &auth[colon + 1..]
                 if host.isEmpty() {
-                    return Err(Error.fromString(ErrorKind.InvalidUrl, format("empty host in `{raw}`")))
+                    raise Error.fromString(ErrorKind.InvalidUrl, format("empty host in `{raw}`"))
                 }
-                match portStr.parse<uint16>() {
-                    Ok(p) => Ok((host, Some(p)))
-                    Err(_) => Err(Error.fromString(ErrorKind.InvalidUrl, format("invalid port `{portStr}` in `{raw}`")))
+                try {
+                    (host, Some(portStr.parse<uint16>()?))
+                } except {
+                    raise Error.fromString(ErrorKind.InvalidUrl, format("invalid port `{portStr}` in `{raw}`"))
                 }
             }
-            None => Ok((SmallStr.fromStr(auth), None))
+            None => (SmallStr.fromStr(auth), None)
         }
     }
 }

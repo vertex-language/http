@@ -8,7 +8,7 @@ import { Reader, Writer, BlockingReader, BlockingWriter } from "io"
 import "io"
 import { Bytes, ByteBuffer } from "bytes"
 import { fromUtf8 } from "str"
-import { Debug, Formatter, Result as FmtResult } from "fmt"
+import { Debug, Formatter, Error as FmtError } from "fmt"
 
 /// Erased async byte stream backing `StreamingResponse`.
 internal trait AsyncBodySource: Reader + Send {}
@@ -90,7 +90,7 @@ implement StreamingResponse {
 
     /// Buffers the remaining body into a regular `Response`, failing with
     /// `ErrorKind.BodyTooLarge` if the body exceeds `maxBodyBytes`.
-    public async func intoResponse(var self, maxBodyBytes: uint64) -> HttpResult<Response> {
+    public async func intoResponse(var self, maxBodyBytes: uint64) raises Error -> Response {
         var out = ByteBuffer.new()
         var chunk: Vec<uint8> = vec[0 as uint8; 16384]
         loop {
@@ -99,44 +99,45 @@ implement StreamingResponse {
                 break
             }
             if (out.len() as uint64) + (n as uint64) > maxBodyBytes {
-                return Err(Error.new(ErrorKind.BodyTooLarge, "HTTP body exceeds maximum size"))
+                raise Error.new(ErrorKind.BodyTooLarge, "HTTP body exceeds maximum size")
             }
             out.extendFromSlice(&chunk.asSlice()[..n])
         }
-        Ok(Response {
+        Response {
             status: self.status,
             version: self.version,
             headers: self.headers,
             body: out.freeze(),
             upgrade: None,
-        })
+        }
     }
 
     /// Buffers the remaining body into `Bytes`, up to `maxBodyBytes`.
-    public async func bytes(self, maxBodyBytes: uint64) -> HttpResult<Bytes> {
-        Ok(self.intoResponse(maxBodyBytes).await?.intoBody())
+    public async func bytes(self, maxBodyBytes: uint64) raises Error -> Bytes {
+        self.intoResponse(maxBodyBytes).await?.intoBody()
     }
 
     /// Buffers the remaining body as UTF-8 text, up to `maxBodyBytes`.
-    public async func text(self, maxBodyBytes: uint64) -> HttpResult<string> {
+    public async func text(self, maxBodyBytes: uint64) raises Error -> string {
         let body = self.bytes(maxBodyBytes).await?
-        match fromUtf8(body.asSlice()) {
-            Ok(s) => Ok(String.from(s))
-            Err(_) => Err(Error.new(ErrorKind.InvalidUtf8, "response body is not valid UTF-8"))
+        try {
+            String.from(fromUtf8(body.asSlice())?)
+        } except {
+            raise Error.new(ErrorKind.InvalidUtf8, "response body is not valid UTF-8")
         }
     }
 }
 
 implement Reader for StreamingResponse {
-    async func read(&mut self, buf: &mut [uint8]) -> io.Result<uint> {
+    async func read(&mut self, buf: &mut [uint8]) raises io.Error -> uint {
         if buf.isEmpty() {
-            return Ok(0)
+            return 0
         }
         match &mut self.state {
-            StreamBodyState.Empty => Ok(0)
+            StreamBodyState.Empty => 0
             StreamBodyState.Fixed(rem) => {
                 if *rem == 0 {
-                    return Ok(0)
+                    return 0
                 }
                 let cap = if (buf.len() as uint64) < *rem { buf.len() } else { *rem as uint }
                 if !self.rawBuf.isEmpty() {
@@ -144,17 +145,17 @@ implement Reader for StreamingResponse {
                     buf[..take].copyFromSlice(&self.rawBuf.asSlice()[..take])
                     self.rawBuf.advance(take)
                     *rem -= take as uint64
-                    return Ok(take)
+                    return take
                 }
                 let n = self.source.read(&mut buf[..cap]).await?
                 if n == 0 {
-                    return Err(io.Error.fromStatic(
+                    raise io.Error.fromStatic(
                         io.ErrorKind.UnexpectedEof,
                         "unexpected EOF while reading HTTP response body",
-                    ))
+                    )
                 }
                 *rem -= n as uint64
-                Ok(n)
+                n
             }
             StreamBodyState.Chunked(decoder, decoded, done) => {
                 loop {
@@ -162,33 +163,26 @@ implement Reader for StreamingResponse {
                         let take = if decoded.len() < buf.len() { decoded.len() } else { buf.len() }
                         buf[..take].copyFromSlice(&decoded.asSlice()[..take])
                         decoded.advance(take)
-                        return Ok(take)
+                        return take
                     }
                     if *done {
-                        return Ok(0)
+                        return 0
                     }
-                    match decoder.decode(&mut self.rawBuf, decoded) {
-                        Ok(finished) => {
-                            if finished {
-                                *done = true
-                            }
-                            if !decoded.isEmpty() {
-                                continue
-                            }
-                            if *done {
-                                return Ok(0)
-                            }
-                        }
-                        Err(e) => {
-                            return Err(io.Error.new(io.ErrorKind.InvalidData, e.message()))
-                        }
+                    *done = try { decoder.decode(&mut self.rawBuf, decoded)? } except e {
+                        raise io.Error.new(io.ErrorKind.InvalidData, e.message())
+                    }
+                    if !decoded.isEmpty() {
+                        continue
+                    }
+                    if *done {
+                        return 0
                     }
                     let n = self.source.readBuf(&mut self.rawBuf).await?
                     if n == 0 {
-                        return Err(io.Error.fromStatic(
+                        raise io.Error.fromStatic(
                             io.ErrorKind.UnexpectedEof,
                             "unexpected EOF in chunked HTTP response body",
-                        ))
+                        )
                     }
                 }
             }
@@ -197,21 +191,21 @@ implement Reader for StreamingResponse {
                     let take = if self.rawBuf.len() < buf.len() { self.rawBuf.len() } else { buf.len() }
                     buf[..take].copyFromSlice(&self.rawBuf.asSlice()[..take])
                     self.rawBuf.advance(take)
-                    return Ok(take)
+                    return take
                 }
-                self.source.read(buf).await
+                self.source.read(buf).await?
             }
         }
     }
 }
 
 implement Debug for StreamingResponse {
-    func fmt(&self, f: &mut Formatter) -> FmtResult {
+    func fmt(&self, f: &mut Formatter) raises FmtError {
         f.debugStruct("StreamingResponse")
             .field("status", &self.status)
             .field("version", &self.version)
             .field("headers", &self.headers)
-            .finish()
+            .finish()?
     }
 }
 
@@ -265,7 +259,7 @@ implement BlockingStreamingResponse {
 
     /// Buffers the remaining body into a regular `Response`, failing with
     /// `ErrorKind.BodyTooLarge` if the body exceeds `maxBodyBytes`.
-    public func intoResponseBlocking(var self, maxBodyBytes: uint64) -> HttpResult<Response> {
+    public func intoResponseBlocking(var self, maxBodyBytes: uint64) raises Error -> Response {
         var out = ByteBuffer.new()
         var chunk: [uint8; 16384] = [0; 16384]
         loop {
@@ -274,30 +268,30 @@ implement BlockingStreamingResponse {
                 break
             }
             if (out.len() as uint64) + (n as uint64) > maxBodyBytes {
-                return Err(Error.new(ErrorKind.BodyTooLarge, "HTTP body exceeds maximum size"))
+                raise Error.new(ErrorKind.BodyTooLarge, "HTTP body exceeds maximum size")
             }
             out.extendFromSlice(&chunk[..n])
         }
-        Ok(Response {
+        Response {
             status: self.status,
             version: self.version,
             headers: self.headers,
             body: out.freeze(),
             upgrade: None,
-        })
+        }
     }
 }
 
 implement BlockingReader for BlockingStreamingResponse {
-    func readBlocking(&mut self, buf: &mut [uint8]) -> io.Result<uint> {
+    func readBlocking(&mut self, buf: &mut [uint8]) raises io.Error -> uint {
         if buf.isEmpty() {
-            return Ok(0)
+            return 0
         }
         match &mut self.state {
-            StreamBodyState.Empty => Ok(0)
+            StreamBodyState.Empty => 0
             StreamBodyState.Fixed(rem) => {
                 if *rem == 0 {
-                    return Ok(0)
+                    return 0
                 }
                 let cap = if (buf.len() as uint64) < *rem { buf.len() } else { *rem as uint }
                 if !self.rawBuf.isEmpty() {
@@ -305,17 +299,17 @@ implement BlockingReader for BlockingStreamingResponse {
                     buf[..take].copyFromSlice(&self.rawBuf.asSlice()[..take])
                     self.rawBuf.advance(take)
                     *rem -= take as uint64
-                    return Ok(take)
+                    return take
                 }
                 let n = self.source.readBlocking(&mut buf[..cap])?
                 if n == 0 {
-                    return Err(io.Error.fromStatic(
+                    raise io.Error.fromStatic(
                         io.ErrorKind.UnexpectedEof,
                         "unexpected EOF while reading HTTP response body",
-                    ))
+                    )
                 }
                 *rem -= n as uint64
-                Ok(n)
+                n
             }
             StreamBodyState.Chunked(decoder, decoded, done) => {
                 var tmp: [uint8; 8192] = [0; 8192]
@@ -324,33 +318,26 @@ implement BlockingReader for BlockingStreamingResponse {
                         let take = if decoded.len() < buf.len() { decoded.len() } else { buf.len() }
                         buf[..take].copyFromSlice(&decoded.asSlice()[..take])
                         decoded.advance(take)
-                        return Ok(take)
+                        return take
                     }
                     if *done {
-                        return Ok(0)
+                        return 0
                     }
-                    match decoder.decode(&mut self.rawBuf, decoded) {
-                        Ok(finished) => {
-                            if finished {
-                                *done = true
-                            }
-                            if !decoded.isEmpty() {
-                                continue
-                            }
-                            if *done {
-                                return Ok(0)
-                            }
-                        }
-                        Err(e) => {
-                            return Err(io.Error.new(io.ErrorKind.InvalidData, e.message()))
-                        }
+                    *done = try { decoder.decode(&mut self.rawBuf, decoded)? } except e {
+                        raise io.Error.new(io.ErrorKind.InvalidData, e.message())
+                    }
+                    if !decoded.isEmpty() {
+                        continue
+                    }
+                    if *done {
+                        return 0
                     }
                     let n = self.source.readBlocking(&mut tmp)?
                     if n == 0 {
-                        return Err(io.Error.fromStatic(
+                        raise io.Error.fromStatic(
                             io.ErrorKind.UnexpectedEof,
                             "unexpected EOF in chunked HTTP response body",
-                        ))
+                        )
                     }
                     self.rawBuf.extendFromSlice(&tmp[..n])
                 }
@@ -360,21 +347,21 @@ implement BlockingReader for BlockingStreamingResponse {
                     let take = if self.rawBuf.len() < buf.len() { self.rawBuf.len() } else { buf.len() }
                     buf[..take].copyFromSlice(&self.rawBuf.asSlice()[..take])
                     self.rawBuf.advance(take)
-                    return Ok(take)
+                    return take
                 }
-                self.source.readBlocking(buf)
+                self.source.readBlocking(buf)?
             }
         }
     }
 }
 
 implement Debug for BlockingStreamingResponse {
-    func fmt(&self, f: &mut Formatter) -> FmtResult {
+    func fmt(&self, f: &mut Formatter) raises FmtError {
         f.debugStruct("BlockingStreamingResponse")
             .field("status", &self.status)
             .field("version", &self.version)
             .field("headers", &self.headers)
-            .finish()
+            .finish()?
     }
 }
 
@@ -383,7 +370,7 @@ implement Debug for BlockingStreamingResponse {
 public async func sendStreamingOver<S: Reader + Writer + Send + static>(
     var stream: S,
     req: &Request,
-) -> HttpResult<StreamingResponse> {
+) raises Error -> StreamingResponse {
     let encoded = encodeRequest(req, false)?
     stream.writeAll(encoded.asSlice()).await?
     stream.flush().await?
@@ -397,17 +384,17 @@ public async func sendStreamingOver<S: Reader + Writer + Send + static>(
         }
         let n = stream.readBuf(&mut readBuf).await?
         if n == 0 {
-            return Err(Error.new(ErrorKind.ConnectionClosed, "connection closed before response headers"))
+            raise Error.new(ErrorKind.ConnectionClosed, "connection closed before response headers")
         }
     }
-    Ok(StreamingResponse.fromParts(head, stream, readBuf))
+    StreamingResponse.fromParts(head, stream, readBuf)
 }
 
 /// Blocking counterpart to `sendStreamingOver`.
 public func sendStreamingOverBlocking<S: BlockingReader + BlockingWriter + Send + static>(
     var stream: S,
     req: &Request,
-) -> HttpResult<BlockingStreamingResponse> {
+) raises Error -> BlockingStreamingResponse {
     let encoded = encodeRequest(req, false)?
     stream.writeAllBlocking(encoded.asSlice())?
     stream.flushBlocking()?
@@ -422,9 +409,9 @@ public func sendStreamingOverBlocking<S: BlockingReader + BlockingWriter + Send 
         }
         let n = stream.readBlocking(&mut chunk)?
         if n == 0 {
-            return Err(Error.new(ErrorKind.ConnectionClosed, "connection closed before response headers"))
+            raise Error.new(ErrorKind.ConnectionClosed, "connection closed before response headers")
         }
         readBuf.extendFromSlice(&chunk[..n])
     }
-    Ok(BlockingStreamingResponse.fromParts(head, stream, readBuf))
+    BlockingStreamingResponse.fromParts(head, stream, readBuf)
 }

@@ -35,9 +35,9 @@ async func router(req: Request) -> Response {
     Response.new(StatusCode.NOT_FOUND).withTextBody("not found\n")
 }
 
-async func main() -> Result<(), http.Error> {
+async func main() raises http.Error {
     let args = env.args()
     let addr = if args.len() > 1 { args[1].clone() } else { "127.0.0.1:8080".toString() }
     println("listening on http://{addr}")
-    http.serve(addr.asStr(), router).await
+    http.serve(addr.asStr(), router).await?
 }

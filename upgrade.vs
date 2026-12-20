@@ -9,7 +9,7 @@ import { Reader, Writer, Slice as IoSlice } from "io"
 import "io"
 import { Bytes } from "bytes"
 import { Arc, Mutex } from "sync"
-import { Debug, Formatter, Result as FmtResult } from "fmt"
+import { Debug, Formatter, Error as FmtError } from "fmt"
 import tls from "tls"
 
 /// A byte stream that can be read, written and sent to another thread: what
@@ -60,30 +60,30 @@ implement Upgraded {
 }
 
 implement Reader for Upgraded {
-    async func read(&mut self, buf: &mut [uint8]) -> io.Result<uint> {
+    async func read(&mut self, buf: &mut [uint8]) raises io.Error -> uint {
         if !self.readAhead.isEmpty() {
             let n = if buf.len() < self.readAhead.len() { buf.len() } else { self.readAhead.len() }
             buf[..n].copyFromSlice(&self.readAhead.asSlice()[..n])
             self.readAhead.advance(n)
-            return Ok(n)
+            return n
         }
-        self.io.read(buf).await
+        self.io.read(buf).await?
     }
 }
 
 implement Writer for Upgraded {
-    async func write(&mut self, buf: &[uint8]) -> io.Result<uint> { self.io.write(buf).await }
-    async func writeVectored(&mut self, bufs: &[IoSlice]) -> io.Result<uint> { self.io.writeVectored(bufs).await }
-    async func flush(&mut self) -> io.Result<()> { self.io.flush().await }
-    async func close(&mut self) -> io.Result<()> { self.io.close().await }
+    async func write(&mut self, buf: &[uint8]) raises io.Error -> uint { self.io.write(buf).await? }
+    async func writeVectored(&mut self, bufs: &[IoSlice]) raises io.Error -> uint { self.io.writeVectored(bufs).await? }
+    async func flush(&mut self) raises io.Error { self.io.flush().await? }
+    async func close(&mut self) raises io.Error { self.io.close().await? }
 }
 
 implement Debug for Upgraded {
-    func fmt(&self, f: &mut Formatter) -> FmtResult {
+    func fmt(&self, f: &mut Formatter) raises FmtError {
         f.debugStruct("Upgraded")
             .field("readAhead", &self.readAhead.len())
             .field("tls", &self.tlsInfo.isSome())
-            .finish()
+            .finish()?
     }
 }
 
@@ -128,7 +128,7 @@ implement Clone for UpgradeHook {
 }
 
 implement Debug for UpgradeHook {
-    func fmt(&self, f: &mut Formatter) -> FmtResult {
-        f.writeStr("UpgradeHook")
+    func fmt(&self, f: &mut Formatter) raises FmtError {
+        f.writeStr("UpgradeHook")?
     }
 }

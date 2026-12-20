@@ -31,24 +31,24 @@ implement Request {
         }
     }
 
-    public func get<U: IntoUrl>(target: U) -> HttpResult<Request> {
-        Ok(Request.new(Method.Get, intoRequestUrl(target)?))
+    public func get<U: IntoUrl>(target: U) raises Error -> Request {
+        Request.new(Method.Get, intoRequestUrl(target)?)
     }
 
-    public func head<U: IntoUrl>(target: U) -> HttpResult<Request> {
-        Ok(Request.new(Method.Head, intoRequestUrl(target)?))
+    public func head<U: IntoUrl>(target: U) raises Error -> Request {
+        Request.new(Method.Head, intoRequestUrl(target)?)
     }
 
-    public func post<U: IntoUrl>(target: U) -> HttpResult<Request> {
-        Ok(Request.new(Method.Post, intoRequestUrl(target)?))
+    public func post<U: IntoUrl>(target: U) raises Error -> Request {
+        Request.new(Method.Post, intoRequestUrl(target)?)
     }
 
-    public func put<U: IntoUrl>(target: U) -> HttpResult<Request> {
-        Ok(Request.new(Method.Put, intoRequestUrl(target)?))
+    public func put<U: IntoUrl>(target: U) raises Error -> Request {
+        Request.new(Method.Put, intoRequestUrl(target)?)
     }
 
-    public func delete<U: IntoUrl>(target: U) -> HttpResult<Request> {
-        Ok(Request.new(Method.Delete, intoRequestUrl(target)?))
+    public func delete<U: IntoUrl>(target: U) raises Error -> Request {
+        Request.new(Method.Delete, intoRequestUrl(target)?)
     }
 
     public func withHeader(var self, name: &string, value: &string) -> Request {
@@ -118,10 +118,11 @@ implement Request {
     }
     public func intoBody(self) -> Bytes { self.body }
 
-    public func text(&self) -> HttpResult<string> {
-        match fromUtf8(self.body.asSlice()) {
-            Ok(s) => Ok(String.from(s))
-            Err(_) => Err(Error.new(ErrorKind.InvalidUtf8, "request body is not valid UTF-8"))
+    public func text(&self) raises Error -> string {
+        try {
+            String.from(fromUtf8(self.body.asSlice())?)
+        } except {
+            raise Error.new(ErrorKind.InvalidUtf8, "request body is not valid UTF-8")
         }
     }
 }
@@ -240,10 +241,11 @@ implement Response {
     public func body(&self) -> &Bytes { &self.body }
     public func intoBody(self) -> Bytes { self.body }
 
-    public func text(&self) -> HttpResult<string> {
-        match fromUtf8(self.body.asSlice()) {
-            Ok(s) => Ok(String.from(s))
-            Err(_) => Err(Error.new(ErrorKind.InvalidUtf8, "response body is not valid UTF-8"))
+    public func text(&self) raises Error -> string {
+        try {
+            String.from(fromUtf8(self.body.asSlice())?)
+        } except {
+            raise Error.new(ErrorKind.InvalidUtf8, "response body is not valid UTF-8")
         }
     }
 }

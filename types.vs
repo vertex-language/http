@@ -5,7 +5,7 @@ package http
 
 import { fromUtf8, fromUtf8Unchecked } from "str"
 import { Bytes } from "bytes"
-import { Debug, Display, Formatter, Result as FmtResult } from "fmt"
+import { Debug, Display, Formatter, Error as FmtError } from "fmt"
 import { copyNonoverlapping } from "ptr"
 
 /// Case-insensitive ASCII equality on byte slices.
@@ -230,29 +230,29 @@ public enum Method {
 }
 
 implement Method {
-    public func parse(s: &string) -> HttpResult<Method> {
+    public func parse(s: &string) raises Error -> Method {
         let b = s.asBytes()
         if b.len() == 3 {
-            if b[0] == 71 && b[1] == 69 && b[2] == 84 { return Ok(Method.Get) }
-            if b[0] == 80 && b[1] == 85 && b[2] == 84 { return Ok(Method.Put) }
+            if b[0] == 71 && b[1] == 69 && b[2] == 84 { return Method.Get }
+            if b[0] == 80 && b[1] == 85 && b[2] == 84 { return Method.Put }
         } else if b.len() == 4 {
-            if b[0] == 80 && b[1] == 79 && b[2] == 83 && b[3] == 84 { return Ok(Method.Post) }
-            if b[0] == 72 && b[1] == 69 && b[2] == 65 && b[3] == 68 { return Ok(Method.Head) }
+            if b[0] == 80 && b[1] == 79 && b[2] == 83 && b[3] == 84 { return Method.Post }
+            if b[0] == 72 && b[1] == 69 && b[2] == 65 && b[3] == 68 { return Method.Head }
         } else if s == "DELETE" {
-            return Ok(Method.Delete)
+            return Method.Delete
         } else if s == "PATCH" {
-            return Ok(Method.Patch)
+            return Method.Patch
         } else if s == "OPTIONS" {
-            return Ok(Method.Options)
+            return Method.Options
         } else if s == "CONNECT" {
-            return Ok(Method.Connect)
+            return Method.Connect
         } else if s == "TRACE" {
-            return Ok(Method.Trace)
+            return Method.Trace
         }
         if !isValidTokenBytes(b) {
-            return Err(Error.fromString(ErrorKind.InvalidMethod, format("invalid HTTP method `{s}`")))
+            raise Error.fromString(ErrorKind.InvalidMethod, format("invalid HTTP method `{s}`"))
         }
-        Ok(Method.Custom(String.from(s)))
+        Method.Custom(String.from(s))
     }
 
     public func asStr(&self) -> &string {
@@ -272,8 +272,8 @@ implement Method {
 }
 
 implement Display for Method {
-    func fmt(&self, f: &mut Formatter) -> FmtResult {
-        f.writeStr(self.asStr())
+    func fmt(&self, f: &mut Formatter) raises FmtError {
+        f.writeStr(self.asStr())?
     }
 }
 
@@ -285,13 +285,13 @@ public enum Version {
 }
 
 implement Version {
-    public func parse(s: &string) -> HttpResult<Version> {
+    public func parse(s: &string) raises Error -> Version {
         if s == "HTTP/1.1" {
-            Ok(Version.Http11)
+            Version.Http11
         } else if s == "HTTP/1.0" {
-            Ok(Version.Http10)
+            Version.Http10
         } else {
-            Err(Error.fromString(ErrorKind.InvalidHttp, format("unsupported HTTP version `{s}`")))
+            raise Error.fromString(ErrorKind.InvalidHttp, format("unsupported HTTP version `{s}`"))
         }
     }
 
@@ -304,8 +304,8 @@ implement Version {
 }
 
 implement Display for Version {
-    func fmt(&self, f: &mut Formatter) -> FmtResult {
-        f.writeStr(self.asStr())
+    func fmt(&self, f: &mut Formatter) raises FmtError {
+        f.writeStr(self.asStr())?
     }
 }
 
@@ -348,11 +348,11 @@ implement StatusCode {
     public const SERVICE_UNAVAILABLE: StatusCode = StatusCode { code: 503 }
     public const GATEWAY_TIMEOUT: StatusCode = StatusCode { code: 504 }
 
-    public func fromUint16(code: uint16) -> HttpResult<StatusCode> {
+    public func fromUint16(code: uint16) raises Error -> StatusCode {
         if code < 100 || code >= 1000 {
-            return Err(Error.fromString(ErrorKind.InvalidStatus, format("invalid HTTP status code {code}")))
+            raise Error.fromString(ErrorKind.InvalidStatus, format("invalid HTTP status code {code}"))
         }
-        Ok(StatusCode { code })
+        StatusCode { code }
     }
 
     public func asUint16(&self) -> uint16 { self.code }
@@ -401,12 +401,12 @@ implement StatusCode {
 }
 
 implement Display for StatusCode {
-    func fmt(&self, f: &mut Formatter) -> FmtResult {
+    func fmt(&self, f: &mut Formatter) raises FmtError {
         let reason = self.canonicalReason()
         if reason.isEmpty() {
-            f.writeStr(format("{}", self.code).asStr())
+            f.writeStr(format("{}", self.code).asStr())?
         } else {
-            f.writeStr(format("{} {reason}", self.code).asStr())
+            f.writeStr(format("{} {reason}", self.code).asStr())?
         }
     }
 }
@@ -835,7 +835,7 @@ implement PartialEq for HeaderMap {
 implement Eq for HeaderMap {}
 
 implement Debug for HeaderMap {
-    func fmt(&self, f: &mut Formatter) -> FmtResult {
+    func fmt(&self, f: &mut Formatter) raises FmtError {
         f.writeStr("HeaderMap [")?;
         let total = self.len()
         var i: uint = 0
@@ -849,6 +849,6 @@ implement Debug for HeaderMap {
             f.writeStr(v)?;
             i += 1
         }
-        f.writeStr("]")
+        f.writeStr("]")?
     }
 }

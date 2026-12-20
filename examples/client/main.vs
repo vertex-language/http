@@ -9,7 +9,7 @@ import "http"
 import { Client, Request } from "http"
 import { Duration } from "time"
 
-func main() -> Result<(), http.Error> {
+func main() raises http.Error {
     let args = env.args()
     let url = if args.len() > 1 { args[1].clone() } else { "http://127.0.0.1:8080/".toString() }
 
@@ -23,5 +23,4 @@ func main() -> Result<(), http.Error> {
     }
     println("")
     print("{}", res.text()?)
-    Ok(())
 }

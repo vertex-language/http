@@ -4,18 +4,18 @@ version = 2
 packages {
     ["crypto"] {
         version = "0.1.0"
-        source = "gh:vertex-language/crypto#f231ef01ff990a7db23de32d4ff1b7f657d7155f"
-        checksum = "sha256:c68aa9dd653e91b62e362337abe84a285e4e1c461fdb925b2ee83dcd5457c7fd"
+        source = "gh:vertex-language/crypto#ada1041eefb837e70a9c9482717b8d9603654601"
+        checksum = "sha256:fd1edd69cae8a8f3463fc8585eafbce9aa47624110e34732e86c3d3ade93627f"
     }
     ["tls"] {
         version = "0.1.0"
-        source = "gh:vertex-language/tls#63f8850d46244f47d25355f7bcf5726d992ad465"
-        checksum = "sha256:0469d1882fae85eb44badc1646d240c6ecc2b69c99659c3cf38ed41a79baaba9"
+        source = "gh:vertex-language/tls#ae7852e5b706fe690f94a58e01258d043941d944"
+        checksum = "sha256:04a11a44d15f494fd7293bc883f1ca3a405b2563b9f14106ff7b51d201c356e0"
         deps { "crypto" }
     }
     ["url"] {
         version = "0.1.0"
-        source = "gh:vertex-language/url#8285f358fc89d844dff253696be2c4fdb10af358"
-        checksum = "sha256:5e768beddbffafac4c6c58aecb1c01f19e8a1c9f48ef10c95e0e9600e46e39db"
+        source = "gh:vertex-language/url#8cdf94dd49fd1ddd6c38e6c9cac6a31a55b72f64"
+        checksum = "sha256:148eb00d7d1d3cf7ba096725dad9b13cb026e34202b508a6c67a27f9c3997647"
     }
 }

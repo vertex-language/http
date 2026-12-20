@@ -503,11 +503,8 @@ async func httpsServeTlsAndClient() {
 async func shout(var io: Upgraded) {
     var buf: [uint8; 256] = [0; 256]
     loop {
-        let n = match io.read(&mut buf).await {
-            Ok(0) => break
-            Ok(n) => n
-            Err(_) => break
-        }
+        let n = io.read(&mut buf).await.unwrapOr(0)
+        if n == 0 { break }
         var i: uint = 0
         while i < n {
             if buf[i] >= 97 && buf[i] <= 122 { buf[i] -= 32 }

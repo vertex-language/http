@@ -19,7 +19,7 @@ async func handler(req: Request) -> Response {
     Response.fromText(format("you asked for {}", req.path()))
 }
 
-async func main() -> Result<(), http.Error> {
+async func main() raises http.Error {
     let listener = TcpListener.bind("127.0.0.1:0").await?
     let base = format("http://{}", listener.localAddress()?)
     let (stopTx, stopRx) = channel.bounded<()>(1)
@@ -39,13 +39,12 @@ async func main() -> Result<(), http.Error> {
     println("concurrent -> {} | {}", a?.text()?, b?.text()?)
 
     let url = format("{base}/blocking")
-    let text = task.spawnBlocking(func() -> Result<string, http.Error> {
-        http.getBlocking(url.asStr())?.text()
+    let text = task.spawnBlocking(func() raises http.Error -> string {
+        http.getBlocking(url.asStr())?.text()?
     }).await?
     println("blocking -> {text}")
 
     stopTx.send(()).await.unwrap()
     server.await?
     println("server stopped")
-    Ok(())
 }

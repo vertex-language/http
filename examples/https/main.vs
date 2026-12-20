@@ -21,7 +21,7 @@ async func handler(req: Request) -> Response {
     Response.fromText(format("hello over TLS, alpn {alpn}\n"))
 }
 
-async func main() -> Result<(), http.Error> {
+async func main() raises http.Error {
     let ca = testing.Authority.new()
     let listener = TcpListener.bind("127.0.0.1:0").await?
     let port = listener.localAddress()?.port()
@@ -37,5 +37,4 @@ async func main() -> Result<(), http.Error> {
     let web = Client.new().withTimeout(Duration.fromSecs(10))
     let res = web.get("https://www.google.com/").await?
     println("public: {} from www.google.com ({} bytes)", res.status(), res.body().len())
-    Ok(())
 }

@@ -5,11 +5,12 @@ package http
 import { Reader, Writer, BlockingReader, BlockingWriter } from "io"
 import { Bytes, ByteBuffer } from "bytes"
 import { TcpStream } from "net"
+import { Future } from "future"
 import { Duration } from "time"
 import "task"
 import tls from "tls"
 import { Arc } from "sync"
-import { Debug, Formatter, Result as FmtResult } from "fmt"
+import { Debug, Formatter, Error as FmtError } from "fmt"
 
 /// Reads an HTTP body asynchronously according to `mode`, leaving any
 /// trailing bytes (e.g. a pipelined or next keep-alive message) in `buf`.
@@ -18,32 +19,32 @@ internal async func readBody<R: Reader>(
     buf: &mut ByteBuffer,
     mode: BodyMode,
     maxBytes: uint64,
-) -> HttpResult<Bytes> {
+) raises Error -> Bytes {
     match mode {
-        BodyMode.Empty => Ok(Bytes.new())
+        BodyMode.Empty => Bytes.new()
         BodyMode.Fixed(expected) => {
             if expected > maxBytes {
-                return Err(Error.new(ErrorKind.BodyTooLarge, "HTTP body exceeds maximum size"))
+                raise Error.new(ErrorKind.BodyTooLarge, "HTTP body exceeds maximum size")
             }
             let need = expected as uint
             while buf.len() < need {
                 let n = reader.readBuf(buf).await?
                 if n == 0 {
-                    return Err(Error.new(ErrorKind.ConnectionClosed, "unexpected EOF while reading body"))
+                    raise Error.new(ErrorKind.ConnectionClosed, "unexpected EOF while reading body")
                 }
             }
-            Ok(buf.splitTo(need).freeze())
+            buf.splitTo(need).freeze()
         }
         BodyMode.Chunked => {
             var decoder = ChunkDecoder.new(maxBytes)
             var out = ByteBuffer.new()
             loop {
                 if decoder.decode(buf, &mut out)? {
-                    return Ok(out.freeze())
+                    return out.freeze()
                 }
                 let n = reader.readBuf(buf).await?
                 if n == 0 {
-                    return Err(Error.new(ErrorKind.ConnectionClosed, "unexpected EOF in chunked body"))
+                    raise Error.new(ErrorKind.ConnectionClosed, "unexpected EOF in chunked body")
                 }
             }
         }
@@ -51,10 +52,10 @@ internal async func readBody<R: Reader>(
             while (buf.len() as uint64) <= maxBytes {
                 let n = reader.readBuf(buf).await?
                 if n == 0 {
-                    return Ok(buf.split().freeze())
+                    return buf.split().freeze()
                 }
             }
-            Err(Error.new(ErrorKind.BodyTooLarge, "HTTP body exceeds maximum size"))
+            raise Error.new(ErrorKind.BodyTooLarge, "HTTP body exceeds maximum size")
         }
     }
 }
@@ -65,34 +66,34 @@ internal func readBodyBlocking<R: BlockingReader>(
     buf: &mut ByteBuffer,
     mode: BodyMode,
     maxBytes: uint64,
-) -> HttpResult<Bytes> {
+) raises Error -> Bytes {
     var chunk: [uint8; 8192] = [0; 8192]
     match mode {
-        BodyMode.Empty => Ok(Bytes.new())
+        BodyMode.Empty => Bytes.new()
         BodyMode.Fixed(expected) => {
             if expected > maxBytes {
-                return Err(Error.new(ErrorKind.BodyTooLarge, "HTTP body exceeds maximum size"))
+                raise Error.new(ErrorKind.BodyTooLarge, "HTTP body exceeds maximum size")
             }
             let need = expected as uint
             while buf.len() < need {
                 let n = reader.readBlocking(&mut chunk)?
                 if n == 0 {
-                    return Err(Error.new(ErrorKind.ConnectionClosed, "unexpected EOF while reading body"))
+                    raise Error.new(ErrorKind.ConnectionClosed, "unexpected EOF while reading body")
                 }
                 buf.extendFromSlice(&chunk[0..n])
             }
-            Ok(buf.splitTo(need).freeze())
+            buf.splitTo(need).freeze()
         }
         BodyMode.Chunked => {
             var decoder = ChunkDecoder.new(maxBytes)
             var out = ByteBuffer.new()
             loop {
                 if decoder.decode(buf, &mut out)? {
-                    return Ok(out.freeze())
+                    return out.freeze()
                 }
                 let n = reader.readBlocking(&mut chunk)?
                 if n == 0 {
-                    return Err(Error.new(ErrorKind.ConnectionClosed, "unexpected EOF in chunked body"))
+                    raise Error.new(ErrorKind.ConnectionClosed, "unexpected EOF in chunked body")
                 }
                 buf.extendFromSlice(&chunk[0..n])
             }
@@ -101,11 +102,11 @@ internal func readBodyBlocking<R: BlockingReader>(
             while (buf.len() as uint64) <= maxBytes {
                 let n = reader.readBlocking(&mut chunk)?
                 if n == 0 {
-                    return Ok(buf.split().freeze())
+                    return buf.split().freeze()
                 }
                 buf.extendFromSlice(&chunk[0..n])
             }
-            Err(Error.new(ErrorKind.BodyTooLarge, "HTTP body exceeds maximum size"))
+            raise Error.new(ErrorKind.BodyTooLarge, "HTTP body exceeds maximum size")
         }
     }
 }
@@ -116,10 +117,10 @@ public async func sendOver<S: Reader + Writer>(
     stream: &mut S,
     req: &Request,
     maxBodyBytes: uint64,
-) -> HttpResult<Response> {
+) raises Error -> Response {
     var buf = ByteBuffer.new()
     let (res, _) = sendOverWithBuffer(stream, &mut buf, req, false, maxBodyBytes).await?
-    Ok(res)
+    res
 }
 
 /// Sends one HTTP/1.1 request over `stream`, reusing `readBuf` for persistent
@@ -130,7 +131,7 @@ public async func sendOverWithBuffer<S: Reader + Writer>(
     req: &Request,
     keepAlive: bool,
     maxBodyBytes: uint64,
-) -> HttpResult<(Response, bool)> {
+) raises Error -> (Response, bool) {
     let encoded = encodeRequest(req, keepAlive)?
     stream.writeAll(encoded.asSlice()).await?
     stream.flush().await?
@@ -143,12 +144,12 @@ public async func sendOverWithBuffer<S: Reader + Writer>(
         }
         let n = stream.readBuf(readBuf).await?
         if n == 0 {
-            return Err(Error.new(ErrorKind.ConnectionClosed, "connection closed before response headers"))
+            raise Error.new(ErrorKind.ConnectionClosed, "connection closed before response headers")
         }
     }
     let body = readBody(stream, readBuf, head.bodyMode, maxBodyBytes).await?
     let canKeepAlive = keepAlive && shouldKeepAlive(head.version, &head.headers) && head.bodyMode != BodyMode.UntilEof
-    Ok((
+    (
         Response {
             status: head.status,
             version: head.version,
@@ -157,7 +158,7 @@ public async func sendOverWithBuffer<S: Reader + Writer>(
             upgrade: None,
         },
         canKeepAlive,
-    ))
+    )
 }
 
 /// Sends `req` over `stream` as an upgrade request (`Connection: upgrade`).
@@ -170,9 +171,9 @@ public async func upgradeOver<S: Reader + Writer + Send + static>(
     var stream: S,
     req: &Request,
     maxBodyBytes: uint64,
-) -> HttpResult<(Response, Option<Upgraded>)> {
+) raises Error -> (Response, Option<Upgraded>) {
     if !req.headers.containsKey("upgrade") {
-        return Err(Error.new(ErrorKind.InvalidHeader, "an upgrade request needs an `upgrade` header"))
+        raise Error.new(ErrorKind.InvalidHeader, "an upgrade request needs an `upgrade` header")
     }
     var withConnection: Request
     let toSend = if req.headers.containsKey("connection") {
@@ -193,7 +194,7 @@ public async func upgradeOver<S: Reader + Writer + Send + static>(
         }
         let n = stream.readBuf(&mut readBuf).await?
         if n == 0 {
-            return Err(Error.new(ErrorKind.ConnectionClosed, "connection closed before response headers"))
+            raise Error.new(ErrorKind.ConnectionClosed, "connection closed before response headers")
         }
     }
     if head.status == StatusCode.SWITCHING_PROTOCOLS {
@@ -205,10 +206,10 @@ public async func upgradeOver<S: Reader + Writer + Send + static>(
             upgrade: None,
         }
         let readAhead = readBuf.split().freeze()
-        return Ok((res, Some(Upgraded.new(stream, readAhead))))
+        return (res, Some(Upgraded.new(stream, readAhead)))
     }
     let body = readBody(&mut stream, &mut readBuf, head.bodyMode, maxBodyBytes).await?
-    Ok((
+    (
         Response {
             status: head.status,
             version: head.version,
@@ -217,14 +218,14 @@ public async func upgradeOver<S: Reader + Writer + Send + static>(
             upgrade: None,
         },
         None,
-    ))
+    )
 }
 
 func sendOverBlocking<S: BlockingReader + BlockingWriter>(
     stream: &mut S,
     req: &Request,
     maxBodyBytes: uint64,
-) -> HttpResult<Response> {
+) raises Error -> Response {
     let encoded = encodeRequest(req, false)?
     stream.writeAllBlocking(encoded.asSlice())?
     stream.flushBlocking()?
@@ -239,30 +240,37 @@ func sendOverBlocking<S: BlockingReader + BlockingWriter>(
         }
         let n = stream.readBlocking(&mut chunk)?
         if n == 0 {
-            return Err(Error.new(ErrorKind.ConnectionClosed, "connection closed before response headers"))
+            raise Error.new(ErrorKind.ConnectionClosed, "connection closed before response headers")
         }
         readBuf.extendFromSlice(&chunk[0..n])
     }
     let body = readBodyBlocking(stream, &mut readBuf, head.bodyMode, maxBodyBytes)?
-    Ok(Response {
+    Response {
         status: head.status,
         version: head.version,
         headers: head.headers,
         body,
         upgrade: None,
-    })
+    }
 }
 
 /// Applies redirect rules (RFC 9110 §15.4) given a status code and optional
 /// `Location` header, returning the next `Request` or `None` if done.
-func nextRedirectParts(req: &Request, status: StatusCode, location: Option<&string>) -> HttpResult<Option<Request>> {
+/// Awaits `work`, failing with `TimedOut` once `limit`, if any, is up.
+async func within<T, Fut: Future<Output = HttpResult<T>>>(limit: Option<Duration>, message: &static string, work: Fut) raises Error -> T {
+    let Some(limit) = limit else { return work.await? }
+    let result = try { task.timeout(limit, work).await? } except { raise Error.new(ErrorKind.TimedOut, message) }
+    result?
+}
+
+func nextRedirectParts(req: &Request, status: StatusCode, location: Option<&string>) raises Error -> Option<Request> {
     let code = status.asUint16()
     let isRedirect = code == 301 || code == 302 || code == 303 || code == 307 || code == 308
     if !isRedirect {
-        return Ok(None)
+        return None
     }
     let Some(loc) = location else {
-        return Ok(None)
+        return None
     }
     let nextUrl = req.url.resolve(loc)?
     var nextHeaders = req.headers.clone()
@@ -284,18 +292,18 @@ func nextRedirectParts(req: &Request, status: StatusCode, location: Option<&stri
         (req.method.clone(), req.body.clone())
     }
 
-    Ok(Some(Request {
+    Some(Request {
         method: nextMethod,
         url: nextUrl,
         version: req.version,
         headers: nextHeaders,
         body: nextBody,
         tlsInfo: None,
-    }))
+    })
 }
 
-func nextRedirect(req: &Request, res: &Response) -> HttpResult<Option<Request>> {
-    nextRedirectParts(req, res.status, res.header("location"))
+func nextRedirect(req: &Request, res: &Response) raises Error -> Option<Request> {
+    nextRedirectParts(req, res.status, res.header("location"))?
 }
 
 /// How a `Client` handles HTTP redirect responses (`301`, `302`, `303`, `307`, `308`).
@@ -367,38 +375,31 @@ implement Client {
     }
 
     /// Sends `req` asynchronously, following redirects up to `maxRedirects`.
-    public async func send(&self, var req: Request) -> HttpResult<Response> {
+    public async func send(&self, var req: Request) raises Error -> Response {
         var hops: uint = 0
         loop {
             let secure = req.url.scheme() == "https"
             if !secure && req.url.scheme() != "http" {
-                return Err(Error.fromString(
+                raise Error.fromString(
                     ErrorKind.UnsupportedScheme,
                     format("unsupported URL scheme `{}`", req.url.scheme()),
-                ))
+                )
             }
             let addr = req.url.socketAddress()
-            let res = match self.timeout {
-                Some(dur) => {
-                    match task.timeout(dur, self.sendOnceAsync(addr.asStr(), secure, &req)).await {
-                        Ok(r) => r?
-                        Err(_) => return Err(Error.new(ErrorKind.TimedOut, "HTTP request timed out"))
-                    }
-                }
-                None => self.sendOnceAsync(addr.asStr(), secure, &req).await?
-            }
+            let response = self.sendOnceAsync(addr.asStr(), secure, &req)
+            let res = within(self.timeout, "HTTP request timed out", response).await?
             match self.redirects {
-                Redirects.None => return Ok(res)
+                Redirects.None => return res
                 Redirects.Limited(limit) => {
                     match nextRedirect(&req, &res)? {
                         Some(next) => {
                             if hops >= limit {
-                                return Err(Error.new(ErrorKind.TooManyRedirects, "too many HTTP redirects"))
+                                raise Error.new(ErrorKind.TooManyRedirects, "too many HTTP redirects")
                             }
                             hops += 1
                             req = next
                         }
-                        None => return Ok(res)
+                        None => return res
                     }
                 }
             }
@@ -411,38 +412,31 @@ implement Client {
     /// Follows redirects according to `self.redirects`. The client's timeout
     /// covers connecting, TLS, and reading the response headers (not the full
     /// body transfer).
-    public async func sendStreaming(&self, var req: Request) -> HttpResult<StreamingResponse> {
+    public async func sendStreaming(&self, var req: Request) raises Error -> StreamingResponse {
         var hops: uint = 0
         loop {
             let secure = req.url.scheme() == "https"
             if !secure && req.url.scheme() != "http" {
-                return Err(Error.fromString(
+                raise Error.fromString(
                     ErrorKind.UnsupportedScheme,
                     format("unsupported URL scheme `{}`", req.url.scheme()),
-                ))
+                )
             }
             let addr = req.url.socketAddress()
-            let res = match self.timeout {
-                Some(dur) => {
-                    match task.timeout(dur, self.sendStreamingOnceAsync(addr.asStr(), secure, &req)).await {
-                        Ok(r) => r?
-                        Err(_) => return Err(Error.new(ErrorKind.TimedOut, "HTTP request timed out"))
-                    }
-                }
-                None => self.sendStreamingOnceAsync(addr.asStr(), secure, &req).await?
-            }
+            let response = self.sendStreamingOnceAsync(addr.asStr(), secure, &req)
+            let res = within(self.timeout, "HTTP request timed out", response).await?
             match self.redirects {
-                Redirects.None => return Ok(res)
+                Redirects.None => return res
                 Redirects.Limited(limit) => {
                     match nextRedirectParts(&req, res.status(), res.header("location"))? {
                         Some(next) => {
                             if hops >= limit {
-                                return Err(Error.new(ErrorKind.TooManyRedirects, "too many HTTP redirects"))
+                                raise Error.new(ErrorKind.TooManyRedirects, "too many HTTP redirects")
                             }
                             hops += 1
                             req = next
                         }
-                        None => return Ok(res)
+                        None => return res
                     }
                 }
             }
@@ -461,43 +455,35 @@ implement Client {
     ///     (res, None) => println("refused: {}", res.status())
     /// }
     /// ```
-    public async func upgrade(&self, req: Request) -> HttpResult<(Response, Option<Upgraded>)> {
+    public async func upgrade(&self, req: Request) raises Error -> (Response, Option<Upgraded>) {
         let secure = req.url.scheme() == "https"
         if !secure && req.url.scheme() != "http" {
-            return Err(Error.fromString(
+            raise Error.fromString(
                 ErrorKind.UnsupportedScheme,
                 format("unsupported URL scheme `{}`", req.url.scheme()),
-            ))
+            )
         }
-        match self.timeout {
-            Some(dur) => {
-                match task.timeout(dur, self.upgradeOnce(secure, &req)).await {
-                    Ok(r) => r
-                    Err(_) => Err(Error.new(ErrorKind.TimedOut, "HTTP upgrade timed out"))
-                }
-            }
-            None => self.upgradeOnce(secure, &req).await
-        }
+        within(self.timeout, "HTTP upgrade timed out", self.upgradeOnce(secure, &req)).await?
     }
 
-    public async func get(&self, url: &string) -> HttpResult<Response> {
-        self.send(Request.get(url)?).await
+    public async func get(&self, url: &string) raises Error -> Response {
+        self.send(Request.get(url)?).await?
     }
 
-    public async func post(&self, url: &string, body: Bytes) -> HttpResult<Response> {
-        self.send(Request.post(url)?.withBody(body)).await
+    public async func post(&self, url: &string, body: Bytes) raises Error -> Response {
+        self.send(Request.post(url)?.withBody(body)).await?
     }
 
     /// Blocking form of `send`, running without an async runtime.
-    public func sendBlocking(&self, var req: Request) -> HttpResult<Response> {
+    public func sendBlocking(&self, var req: Request) raises Error -> Response {
         var hops: uint = 0
         loop {
             let secure = req.url.scheme() == "https"
             if !secure && req.url.scheme() != "http" {
-                return Err(Error.fromString(
+                raise Error.fromString(
                     ErrorKind.UnsupportedScheme,
                     format("unsupported URL scheme `{}`", req.url.scheme()),
-                ))
+                )
             }
             let addr = req.url.socketAddress()
             var stream = TcpStream.connectBlocking(addr.asStr())?
@@ -512,17 +498,17 @@ implement Client {
                 sendOverBlocking(&mut stream, &req, self.maxBodyBytes)?
             }
             match self.redirects {
-                Redirects.None => return Ok(res)
+                Redirects.None => return res
                 Redirects.Limited(limit) => {
                     match nextRedirect(&req, &res)? {
                         Some(next) => {
                             if hops >= limit {
-                                return Err(Error.new(ErrorKind.TooManyRedirects, "too many HTTP redirects"))
+                                raise Error.new(ErrorKind.TooManyRedirects, "too many HTTP redirects")
                             }
                             hops += 1
                             req = next
                         }
-                        None => return Ok(res)
+                        None => return res
                     }
                 }
             }
@@ -530,15 +516,15 @@ implement Client {
     }
 
     /// Blocking form of `sendStreaming`, running without an async runtime.
-    public func sendStreamingBlocking(&self, var req: Request) -> HttpResult<BlockingStreamingResponse> {
+    public func sendStreamingBlocking(&self, var req: Request) raises Error -> BlockingStreamingResponse {
         var hops: uint = 0
         loop {
             let secure = req.url.scheme() == "https"
             if !secure && req.url.scheme() != "http" {
-                return Err(Error.fromString(
+                raise Error.fromString(
                     ErrorKind.UnsupportedScheme,
                     format("unsupported URL scheme `{}`", req.url.scheme()),
-                ))
+                )
             }
             let addr = req.url.socketAddress()
             let stream = TcpStream.connectBlocking(addr.asStr())?
@@ -553,41 +539,41 @@ implement Client {
                 sendStreamingOverBlocking(stream, &req)?
             }
             match self.redirects {
-                Redirects.None => return Ok(res)
+                Redirects.None => return res
                 Redirects.Limited(limit) => {
                     match nextRedirectParts(&req, res.status(), res.header("location"))? {
                         Some(next) => {
                             if hops >= limit {
-                                return Err(Error.new(ErrorKind.TooManyRedirects, "too many HTTP redirects"))
+                                raise Error.new(ErrorKind.TooManyRedirects, "too many HTTP redirects")
                             }
                             hops += 1
                             req = next
                         }
-                        None => return Ok(res)
+                        None => return res
                     }
                 }
             }
         }
     }
 
-    public func getBlocking(&self, url: &string) -> HttpResult<Response> {
-        self.sendBlocking(Request.get(url)?)
+    public func getBlocking(&self, url: &string) raises Error -> Response {
+        self.sendBlocking(Request.get(url)?)?
     }
 }
 
 implement Debug for Client {
-    func fmt(&self, f: &mut Formatter) -> FmtResult {
+    func fmt(&self, f: &mut Formatter) raises FmtError {
         f.debugStruct("Client")
             .field("redirects", &self.redirects)
             .field("timeout", &self.timeout)
             .field("maxBodyBytes", &self.maxBodyBytes)
             .field("customTls", &self.tls.isSome())
-            .finish()
+            .finish()?
     }
 }
 
 implement Client {
-    async func upgradeOnce(&self, secure: bool, req: &Request) -> HttpResult<(Response, Option<Upgraded>)> {
+    async func upgradeOnce(&self, secure: bool, req: &Request) raises Error -> (Response, Option<Upgraded>) {
         let addr = req.url.socketAddress()
         let stream = TcpStream.connect(addr.asStr()).await?
         let _ = stream.setNoDelay(true)
@@ -595,30 +581,30 @@ implement Client {
             let secureStream = self.tlsConfig().connect(req.url.host(), stream).await?
             let info = Arc.new(secureStream.info().clone())
             let (res, io) = upgradeOver(secureStream, req, self.maxBodyBytes).await?
-            Ok((res, io.map(func(u: Upgraded) -> Upgraded { u.withTlsInfo(Some(info)) })))
+            (res, io.map(func(u: Upgraded) -> Upgraded { u.withTlsInfo(Some(info)) }))
         } else {
-            upgradeOver(stream, req, self.maxBodyBytes).await
+            upgradeOver(stream, req, self.maxBodyBytes).await?
         }
     }
 
-    async func sendOnceAsync(&self, addr: &string, secure: bool, req: &Request) -> HttpResult<Response> {
+    async func sendOnceAsync(&self, addr: &string, secure: bool, req: &Request) raises Error -> Response {
         let stream = TcpStream.connect(addr).await?
         if secure {
             var secureStream = self.tlsConfig().connect(req.url.host(), stream).await?
-            sendOver(&mut secureStream, req, self.maxBodyBytes).await
+            sendOver(&mut secureStream, req, self.maxBodyBytes).await?
         } else {
             var plain = stream
-            sendOver(&mut plain, req, self.maxBodyBytes).await
+            sendOver(&mut plain, req, self.maxBodyBytes).await?
         }
     }
 
-    async func sendStreamingOnceAsync(&self, addr: &string, secure: bool, req: &Request) -> HttpResult<StreamingResponse> {
+    async func sendStreamingOnceAsync(&self, addr: &string, secure: bool, req: &Request) raises Error -> StreamingResponse {
         let stream = TcpStream.connect(addr).await?
         if secure {
             let secureStream = self.tlsConfig().connect(req.url.host(), stream).await?
-            sendStreamingOver(secureStream, req).await
+            sendStreamingOver(secureStream, req).await?
         } else {
-            sendStreamingOver(stream, req).await
+            sendStreamingOver(stream, req).await?
         }
     }
 }

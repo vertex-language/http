@@ -3,6 +3,7 @@
 
 package http
 
+import io from "io"
 import { Reader, Writer, Slice as IoSlice } from "io"
 import { Bytes, ByteBuffer } from "bytes"
 import { Listener, TcpListener, TcpStream, ToSocketAddresses } from "net"
@@ -22,7 +23,7 @@ const PIPELINE_FLUSH_THRESHOLD: uint = 16384
 
 /// Writes two slices back-to-back using `writeVectored` (`writev`), handling
 /// short writes across the slice boundary.
-async func writeAllTwo<S: Writer>(stream: &mut S, a: &[uint8], b: &[uint8]) -> HttpResult<()> {
+async func writeAllTwo<S: Writer>(stream: &mut S, a: &[uint8], b: &[uint8]) raises Error {
     var aOff: uint = 0
     var bOff: uint = 0
     let aLen = a.len()
@@ -31,7 +32,7 @@ async func writeAllTwo<S: Writer>(stream: &mut S, a: &[uint8], b: &[uint8]) -> H
         let slices = [IoSlice.new(&a[aOff..aLen]), IoSlice.new(&b[bOff..bLen])]
         let n = stream.writeVectored(&slices).await?
         if n == 0 {
-            return Err(Error.new(ErrorKind.ConnectionClosed, "write zero bytes"))
+            raise Error.new(ErrorKind.ConnectionClosed, "write zero bytes")
         }
         let aRem = aLen - aOff
         if n <= aRem {
@@ -44,17 +45,23 @@ async func writeAllTwo<S: Writer>(stream: &mut S, a: &[uint8], b: &[uint8]) -> H
     if bOff < bLen {
         stream.writeAll(&b[bOff..bLen]).await?
     }
-    Ok(())
 }
 
 /// Flushes `writeBuf` to `stream` and clears it.
-async func flushWriteBuf<S: Writer>(stream: &mut S, writeBuf: &mut ByteBuffer) -> HttpResult<()> {
+async func flushWriteBuf<S: Writer>(stream: &mut S, writeBuf: &mut ByteBuffer) raises Error {
     if !writeBuf.isEmpty() {
         stream.writeAll(writeBuf.asSlice()).await?
         stream.flush().await?
         writeBuf.clear()
     }
-    Ok(())
+}
+
+/// Answers a request that can't be served, after the responses already
+/// queued, and closes the connection.
+async func refuse<S: Writer>(stream: &mut S, writeBuf: &mut ByteBuffer, dateCache: &mut DateCache, res: &Response) raises Error {
+    let _ = encodeResponseInto(writeBuf, res, false, false, false, Some(dateCache.headerLine()), true)?
+    let _ = flushWriteBuf(stream, writeBuf).await
+    let _ = stream.close().await
 }
 
 /// Serves HTTP/1.1 requests on a single connection (any `io.Reader + io.Writer`,
@@ -68,15 +75,15 @@ async func flushWriteBuf<S: Writer>(stream: &mut S, writeBuf: &mut ByteBuffer) -
 public async func serveConnection<S: Reader + Writer + Send + static, F: Fn(Request) -> Fut, Fut: Future<Output = Response>>(
     stream: S,
     handler: &F,
-) -> HttpResult<()> {
-    serveConnectionWith(stream, handler, None).await
+) raises Error {
+    serveConnectionWith(stream, handler, None).await?
 }
 
 async func serveConnectionWith<S: Reader + Writer + Send + static, F: Fn(Request) -> Fut, Fut: Future<Output = Response>>(
     var stream: S,
     handler: &F,
     tlsInfo: Option<Arc<tls.ConnectionInfo>>,
-) -> HttpResult<()> {
+) raises Error {
     var buf = ByteBuffer.withCapacity(8192)
     var writeBuf = ByteBuffer.withCapacity(4096)
     var dateCache = DateCache.new()
@@ -86,63 +93,42 @@ async func serveConnectionWith<S: Reader + Writer + Send + static, F: Fn(Request
             match findHeaderEnd(buf.asSlice()) {
                 Some(headerEnd) => {
                     if headerEnd > MAX_HEADER_BYTES {
-                        let bad = Response.new(StatusCode.PAYLOAD_TOO_LARGE).withTextBody("HTTP request headers exceed maximum size")
-                        let _ = encodeResponseInto(&mut writeBuf, &bad, false, false, false, Some(dateCache.headerLine()), true)?
-                        let _ = flushWriteBuf(&mut stream, &mut writeBuf).await
-                        let _ = stream.close().await
-                        return Ok(())
+                        refuse(&mut stream, &mut writeBuf, &mut dateCache, &Response.new(StatusCode.PAYLOAD_TOO_LARGE).withTextBody("HTTP request headers exceed maximum size")).await?
+                        return
                     }
                     let rawHead = buf.splitTo(headerEnd).freeze()
-                    match parseRequestHeadBytes(rawHead) {
-                        Ok(p) => break p
-                        Err(e) => {
-                            let bad = Response.badRequest(e.message())
-                            let _ = encodeResponseInto(&mut writeBuf, &bad, false, false, false, Some(dateCache.headerLine()), true)?
-                            let _ = flushWriteBuf(&mut stream, &mut writeBuf).await
-                            let _ = stream.close().await
-                            return Ok(())
-                        }
+                    break try { parseRequestHeadBytes(rawHead)? } except e {
+                        refuse(&mut stream, &mut writeBuf, &mut dateCache, &Response.badRequest(e.message())).await?
+                        return
                     }
                 }
                 None => {
                     if buf.len() > MAX_HEADER_BYTES {
-                        let bad = Response.new(StatusCode.PAYLOAD_TOO_LARGE).withTextBody("HTTP request headers exceed maximum size")
-                        let _ = encodeResponseInto(&mut writeBuf, &bad, false, false, false, Some(dateCache.headerLine()), true)?
-                        let _ = flushWriteBuf(&mut stream, &mut writeBuf).await
-                        let _ = stream.close().await
-                        return Ok(())
+                        refuse(&mut stream, &mut writeBuf, &mut dateCache, &Response.new(StatusCode.PAYLOAD_TOO_LARGE).withTextBody("HTTP request headers exceed maximum size")).await?
+                        return
                     }
                     // Never block on read while pipelined responses are queued.
                     flushWriteBuf(&mut stream, &mut writeBuf).await?
                     let n = stream.readBuf(&mut buf).await?
                     if n == 0 {
                         if buf.isEmpty() {
-                            return Ok(())
+                            return
                         }
-                        let bad = Response.badRequest("incomplete HTTP request")
-                        let _ = encodeResponseInto(&mut writeBuf, &bad, false, false, false, Some(dateCache.headerLine()), true)?
-                        let _ = flushWriteBuf(&mut stream, &mut writeBuf).await
-                        let _ = stream.close().await
-                        return Ok(())
+                        refuse(&mut stream, &mut writeBuf, &mut dateCache, &Response.badRequest("incomplete HTTP request")).await?
+                        return
                     }
                 }
             }
         }
 
-        let body = match readBody(&mut stream, &mut buf, parsed.bodyMode, DEFAULT_MAX_BODY_BYTES).await {
-            Ok(b) => b
-            Err(e) => {
-                let status = if e.kind() == ErrorKind.BodyTooLarge {
-                    StatusCode.PAYLOAD_TOO_LARGE
-                } else {
-                    StatusCode.BAD_REQUEST
-                }
-                let bad = Response.new(status).withTextBody(e.message())
-                let _ = encodeResponseInto(&mut writeBuf, &bad, false, false, false, Some(dateCache.headerLine()), true)?
-                let _ = flushWriteBuf(&mut stream, &mut writeBuf).await
-                let _ = stream.close().await
-                return Ok(())
+        let body = try { readBody(&mut stream, &mut buf, parsed.bodyMode, DEFAULT_MAX_BODY_BYTES).await? } except e {
+            let status = if e.kind() == ErrorKind.BodyTooLarge {
+                StatusCode.PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode.BAD_REQUEST
             }
+            refuse(&mut stream, &mut writeBuf, &mut dateCache, &Response.new(status).withTextBody(e.message())).await?
+            return
         }
 
         let isHead = parsed.method == Method.Head
@@ -169,7 +155,7 @@ async func serveConnectionWith<S: Reader + Writer + Send + static, F: Fn(Request
                     flushWriteBuf(&mut stream, &mut writeBuf).await?
                     let readAhead = buf.split().freeze()
                     hook.run(Upgraded.new(stream, readAhead).withTlsInfo(tlsInfo)).await
-                    return Ok(())
+                    return
                 }
             }
         }
@@ -198,7 +184,7 @@ async func serveConnectionWith<S: Reader + Writer + Send + static, F: Fn(Request
 
         if !keepAlive {
             let _ = stream.close().await
-            return Ok(())
+            return
         }
     }
 }
@@ -212,7 +198,7 @@ public async func serveListener<
 >(
     listener: L,
     handler: F,
-) -> HttpResult<()> {
+) raises Error {
     let shared = Arc.new(handler)
     loop {
         let (stream, _) = listener.accept().await?
@@ -234,7 +220,7 @@ public async func serveWithShutdown<
     listener: L,
     handler: F,
     var shutdown: S,
-) -> HttpResult<()> {
+) raises Error {
     let shared = Arc.new(handler)
     loop {
         match task.select(listener.accept(), &mut shutdown).await {
@@ -245,7 +231,7 @@ public async func serveWithShutdown<
                     let _ = serveConnection(stream, &*h).await
                 })
             }
-            Either.Right(_) => return Ok(())
+            Either.Right(_) => return
         }
     }
 }
@@ -259,7 +245,7 @@ public async func serveWorkStealing<
 >(
     addr: A,
     handler: F,
-) -> HttpResult<()> {
+) raises Error {
     let listener = TcpListener.bind(addr).await?
     let shared = Arc.new(handler)
     loop {
@@ -298,7 +284,7 @@ public async func serve<
 >(
     addr: A,
     handler: F,
-) -> HttpResult<()> {
+) raises Error {
     let first = TcpListener.bindReusePort(addr).await?
     let boundAddr = first.localAddress()?
     var numWorkers = thread.availableParallelism()
@@ -314,34 +300,27 @@ public async func serve<
     }
 
     let shared = Arc.new(handler)
-    let (errTx, errRx) = channel.unbounded<Error>()
+    let (errTx, errRx) = channel.unbounded<io.Error>()
     for listener in listeners {
         let h = shared.clone()
         let tx = errTx.clone()
         thread.spawnDetached(func() {
             task.runLocal(async {
                 loop {
-                    match listener.accept().await {
-                        Ok((stream, _)) => {
-                            let _ = stream.setNoDelay(true)
-                            let connH = h.clone()
-                            task.spawnLocal(async {
-                                let _ = serveConnection(stream, &*connH).await
-                            })
-                        }
-                        Err(e) => {
-                            let _ = tx.trySend(Error.fromIo(e))
-                            return
-                        }
+                    let (stream, _) = try { listener.accept().await? } except e {
+                        let _ = tx.trySend(e)
+                        return
                     }
+                    let _ = stream.setNoDelay(true)
+                    let connH = h.clone()
+                    task.spawnLocal(async {
+                        let _ = serveConnection(stream, &*connH).await
+                    })
                 }
             })
         })
     }
-    match errRx.recv().await {
-        Ok(e) => Err(e)
-        Err(_) => Ok(())
-    }
+    if let Ok(e) = errRx.recv().await { raise e }
 }
 
 /// Thread-per-core `http.serve` for macOS / BSD (round-robin acceptor -> per-core
@@ -354,7 +333,7 @@ public async func serve<
 >(
     addr: A,
     handler: F,
-) -> HttpResult<()> {
+) raises Error {
     let listener = TcpListener.bind(addr).await?
     var numWorkers = thread.availableParallelism()
     if numWorkers == 0 {
@@ -370,46 +349,35 @@ public async func serve<
         thread.spawnDetached(func() {
             task.runLocal(async {
                 loop {
-                    match rx.recv().await {
-                        Ok(stream) => {
-                            let connH = h.clone()
-                            task.spawnLocal(async {
-                                let _ = serveConnection(stream, &*connH).await
-                            })
-                        }
-                        Err(_) => return
-                    }
+                    let stream = try { rx.recv().await? } except { return }
+                    let connH = h.clone()
+                    task.spawnLocal(async {
+                        let _ = serveConnection(stream, &*connH).await
+                    })
                 }
             })
         })
         i += 1
     }
 
-    let (errTx, errRx) = channel.unbounded<Error>()
+    let (errTx, errRx) = channel.unbounded<io.Error>()
     thread.spawnDetached(func() {
         var next: uint = 0
         loop {
-            match listener.acceptBlocking() {
-                Ok((stream, _)) => {
-                    let _ = stream.setNoDelay(true)
-                    let idx = next % numWorkers
-                    next = next.wrappingAdd(1)
-                    if senders[idx].trySend(stream).isErr() {
-                        return
-                    }
-                }
-                Err(e) => {
-                    let _ = errTx.trySend(Error.fromIo(e))
-                    return
-                }
+            let (stream, _) = try { listener.acceptBlocking()? } except e {
+                let _ = errTx.trySend(e)
+                return
+            }
+            let _ = stream.setNoDelay(true)
+            let idx = next % numWorkers
+            next = next.wrappingAdd(1)
+            if senders[idx].trySend(stream).isErr() {
+                return
             }
         }
     })
 
-    match errRx.recv().await {
-        Ok(e) => Err(e)
-        Err(_) => Ok(())
-    }
+    if let Ok(e) = errRx.recv().await { raise e }
 }
 
 /// Binds on `addr` and serves HTTPS with `config`: each connection's TLS
@@ -428,9 +396,9 @@ public async func serveTls<
     addr: A,
     config: tls.ServerConfig,
     handler: F,
-) -> HttpResult<()> {
+) raises Error {
     let listener = TcpListener.bind(addr).await?
-    serveTlsListener(listener, config, handler).await
+    serveTlsListener(listener, config, handler).await?
 }
 
 /// `serveTls` on a listener you made, such as one bound to port 0 or a
@@ -443,7 +411,7 @@ public async func serveTlsListener<
     listener: L,
     config: tls.ServerConfig,
     handler: F,
-) -> HttpResult<()> {
+) raises Error {
     let config = config.withAlpn(&["http/1.1"])
     let shared = Arc.new(handler)
     loop {

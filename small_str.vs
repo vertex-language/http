@@ -5,7 +5,7 @@ package http
 
 import { fromUtf8Unchecked } from "str"
 import { Bytes } from "bytes"
-import { Debug, Display, Formatter, Result as FmtResult } from "fmt"
+import { Debug, Display, Formatter, Error as FmtError } from "fmt"
 
 internal const SMALL_STR_CAP: uint = 30
 
@@ -105,13 +105,13 @@ implement PartialEq for SmallStr {
 implement Eq for SmallStr {}
 
 implement Display for SmallStr {
-    func fmt(&self, f: &mut Formatter) -> FmtResult {
-        f.writeStr(self.asStr())
+    func fmt(&self, f: &mut Formatter) raises FmtError {
+        f.writeStr(self.asStr())?
     }
 }
 
 implement Debug for SmallStr {
-    func fmt(&self, f: &mut Formatter) -> FmtResult {
-        Debug.fmt(&self.asStr(), f)
+    func fmt(&self, f: &mut Formatter) raises FmtError {
+        Debug.fmt(&self.asStr(), f)?
     }
 }
